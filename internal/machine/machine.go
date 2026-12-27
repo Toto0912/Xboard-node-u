@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/cedar2025/xboard-node/internal/logstore"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,10 +19,14 @@ import (
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/cedar2025/xboard-node/internal/service"
+	"github.com/cedar2025/xboard-node/internal/upgradecheck"
 )
 
 // nodeHandle tracks a running node service.
 type nodeHandle struct {
+	startup *upgradecheck.Node
+	scope   *logstore.Scope
+	appLog  *nlog.NodeLog
 	cancel  context.CancelFunc
 	done    chan struct{}
 	mailbox *controlplane.NodeMailbox
@@ -44,8 +49,11 @@ type nodeHandle struct {
 //   - maintains a shared WS connection that demuxes events by node_id
 //   - reports machine-level load via POST /machine/status
 type Orchestrator struct {
-	cfg    *config.Config
-	client *panel.Client // machine-level client (no node_id)
+	startup *upgradecheck.Instance
+	scope   *logstore.Scope
+	appLog  *nlog.NodeLog
+	cfg     *config.Config
+	client  *panel.Client // machine-level client (no node_id)
 
 	mu    sync.Mutex
 	nodes map[int]*nodeHandle // node_id → handle
@@ -120,7 +128,21 @@ func (o *Orchestrator) BindingRuntime() (config.MachineRuntime, bool) {
 	return result, true
 }
 
-// Run is the main loop. It blocks until ctx is cancelled.
+// SetStartup installs the observer for this managed launch before Run.
+func (o *Orchestrator) SetStartup(instance *upgradecheck.Instance) { o.startup = instance }
+
+// SetLogScope installs one instance logger for discovery and the shared
+// socket. Each child gets a separate, immutable producer at construction.
+func (o *Orchestrator) SetLogScope(scope *logstore.Scope) {
+	if scope == nil {
+		return
+	}
+	o.scope = scope
+	o.appLog = nlog.Use(o.appLog).ForScope(scope, scope.Identity)
+	o.client.SetLogger(o.appLog)
+}
+
+// Run blocks until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
 	defer o.client.CloseIdleConnections()
 	o.applyIntervals(panel.MachineBaseConfig{})
@@ -193,10 +215,14 @@ func (o *Orchestrator) launchNode(ctx context.Context, mn panel.MachineNode, gen
 	nodeCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
-	h := &nodeHandle{cancel: cancel, done: done, mailbox: mb}
+	h := &nodeHandle{startup: o.startup.Start(mn.ID), cancel: cancel, done: done, mailbox: mb, scope: o.scope.Child(mn.ID)}
+	if h.scope != nil {
+		h.appLog = nlog.Core().ForScope(h.scope, h.scope.Identity)
+	}
 	if rollback != nil {
 		h.nextCheck = time.Now().Add(o.pullInterval)
 		h.checkKernel = true
+		h.startup.Hold(true)
 		h.rollback = rollback
 		h.rollbackUsers = rollbackUsers
 	}
@@ -210,6 +236,7 @@ func (o *Orchestrator) launchNode(ctx context.Context, mn panel.MachineNode, gen
 	nodeCfg := o.cfg.ExpandMachineNode(mn.ID, mn.Type)
 
 	perNodeClient := o.client.ForNode(mn.ID)
+	perNodeClient.SetLogger(h.appLog)
 	perNodeClient.SetDNSResolverSupport(nodeCfg.Kernel.Type)
 
 	// Pre-fetch node config to detect transport-based kernel requirements.
@@ -226,7 +253,7 @@ func (o *Orchestrator) launchNode(ctx context.Context, mn panel.MachineNode, gen
 			nodeCfg.Kernel.Type = model.ResolveKernelForTransport(cfgSnapshot.Network, nodeCfg.Kernel.Type)
 		}
 	} else {
-		nlog.Core().Warn("machine: recovering previous sing-box config", "node_id", mn.ID)
+		nlog.Use(h.appLog).Warn("machine: recovering previous sing-box config", "node_id", mn.ID)
 	}
 	// Reset cached ETag so the subsequent GetConfig in Initial() gets a full response.
 	o.eventsMu.Lock()
@@ -262,9 +289,11 @@ func (o *Orchestrator) launchNode(ctx context.Context, mn panel.MachineNode, gen
 		},
 	})
 	svc := service.NewWithControlPlane(nodeCfg, cp)
+	svc.SetLogScope(h.scope)
+	svc.SetStartup(h.startup)
 	h.svc = svc
 
-	nlog.Core().Info(fmt.Sprintf("machine: starting node %d (%s/%s)",
+	nlog.Use(h.appLog).Info(fmt.Sprintf("machine: starting node %d (%s/%s)",
 		mn.ID, mn.Type, mn.Name))
 
 	go func() {
@@ -282,7 +311,7 @@ func (o *Orchestrator) launchNode(ctx context.Context, mn panel.MachineNode, gen
 			return
 		}
 		if err := svc.Run(nodeCtx); err != nil {
-			nlog.Core().Error("machine node exited with error",
+			nlog.Use(h.appLog).Error("machine node exited with error",
 				"node_id", mn.ID, "error", err)
 		}
 	}()
@@ -309,6 +338,7 @@ func (o *Orchestrator) noteKernelHint(nodeID int, mb *controlplane.NodeMailbox, 
 			h.lastHint = hash
 		}
 		h.checkKernel = true
+		h.startup.Hold(true)
 	}
 	o.mu.Unlock()
 	if wake {
@@ -328,16 +358,18 @@ func (o *Orchestrator) checkKernelSwitch(ctx context.Context, mn panel.MachineNo
 
 	// Use fresh ETags so a hint or a rejected candidate never confirms itself.
 	client := o.client.ForNode(mn.ID)
+	client.SetLogger(h.appLog)
 	client.SetDNSResolverSupport("singbox") // this check runs on a sing-box child before handoff
 	raw, _, err := client.GetConfigContext(ctx)
 	if err != nil || raw == nil {
-		nlog.Core().Warn("machine: kernel check could not confirm config", "node_id", mn.ID, "error", err)
+		nlog.Use(h.appLog).Warn("machine: kernel check could not confirm config", "node_id", mn.ID, "error", err)
 		return
 	}
 	if model.ResolveKernelForTransport(raw.Network, "singbox") != "xray" {
 		o.mu.Lock()
 		if h.configEpoch == epoch {
 			h.checkKernel = false
+			h.startup.Hold(false)
 			// No replacement will bootstrap a roster. Let the current child
 			// confirm a complete config/user pair before restoring grants.
 			h.mailbox.Apply(controlplane.Event{Type: controlplane.EventConfigPending})
@@ -360,7 +392,7 @@ func (o *Orchestrator) checkKernelSwitch(ctx context.Context, mn panel.MachineNo
 		}
 	}
 	if err != nil {
-		nlog.Core().Warn("machine: keeping existing kernel after preflight", "node_id", mn.ID, "error", err)
+		nlog.Use(h.appLog).Warn("machine: keeping existing kernel after preflight", "node_id", mn.ID, "error", err)
 		return
 	}
 	o.mu.Lock()
@@ -372,7 +404,7 @@ func (o *Orchestrator) checkKernelSwitch(ctx context.Context, mn panel.MachineNo
 	if !valid {
 		return
 	}
-	nlog.Core().Info("machine: switching child to Xray", "node_id", mn.ID, "transport", raw.Network)
+	nlog.Use(h.appLog).Info("machine: switching child to Xray", "node_id", mn.ID, "transport", raw.Network)
 	o.stopNode(mn.ID)
 	o.launchNode(ctx, mn, generation, &kernelReplacement{previous: h.svc.StoppedConfig(), users: h.svc.StoppedUsers(), confirmed: confirmed})
 }
@@ -390,7 +422,7 @@ func (o *Orchestrator) stopNode(nodeID int) {
 	delete(o.mailboxes, nodeID)
 	o.eventsMu.Unlock()
 
-	nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
+	nlog.Use(h.appLog).Info(fmt.Sprintf("machine: stopping node %d", nodeID))
 	h.cancel()
 	<-h.done
 	// Keep the handle visible until all cleanup has completed. Discovery must
@@ -412,7 +444,7 @@ func (o *Orchestrator) stopChildren() {
 	o.mu.Unlock()
 
 	for id, h := range handles {
-		nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", id))
+		nlog.Use(h.appLog).Info(fmt.Sprintf("machine: stopping node %d", id))
 		h.cancel()
 	}
 	for _, h := range handles {
@@ -432,21 +464,36 @@ func (o *Orchestrator) stopChildren() {
 func (o *Orchestrator) rediscover(ctx context.Context) {
 	o.mu.Lock()
 	generation, stop := o.generation, o.stopPending
+	if !stop {
+		o.startup.Discovery(upgradecheck.Discovering, nil)
+	}
 	o.stopPending = false
 	o.mu.Unlock()
 	if stop {
+		o.scope.Discovery(nil, true)
 		o.retireWS()
 		o.nextWSAttempt = time.Time{}
 		o.stopChildren()
 	}
 	nodesResp, err := o.client.GetMachineNodesContext(ctx)
 	if err != nil {
-		if errors.Is(err, panel.ErrMachineUnauthorized) {
+		o.mu.Lock()
+		stale := o.generation != generation
+		if !stale && errors.Is(err, panel.ErrMachineUnauthorized) {
+			o.startup.Discovery(upgradecheck.Unauthorized, nil)
+		}
+		o.mu.Unlock()
+		if ctx.Err() != nil || stale {
+			return
+		}
+		revoked := errors.Is(err, panel.ErrMachineUnauthorized)
+		o.scope.Discovery(nil, revoked)
+		if revoked {
 			o.retireWS()
 			o.nextWSAttempt = time.Time{}
 			o.stopChildren()
 		}
-		nlog.Core().Warn("machine node discovery failed", "error", err)
+		nlog.Use(o.appLog).Warn("machine node discovery failed", "error", err)
 		return
 	}
 
@@ -456,6 +503,28 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 	if stale || ctx.Err() != nil {
 		return
 	}
+	ids := make([]int, 0, len(nodesResp.Nodes))
+	for _, node := range nodesResp.Nodes {
+		ids = append(ids, node.ID)
+	}
+	// Register every expected child before any start, stop or handoff.
+	o.mu.Lock()
+	if o.generation != generation || ctx.Err() != nil {
+		o.mu.Unlock()
+		return
+	}
+	o.startup.Discovery(upgradecheck.Reconciling, ids)
+	o.mu.Unlock()
+	// Publish the verified set only after stop/start and handoff decisions.
+	// A newer WS revision keeps its own pending/unauthorized state.
+	defer func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.generation == generation && ctx.Err() == nil {
+			o.startup.Discovery(upgradecheck.Discovered, ids)
+		}
+	}()
+	o.scope.Discovery(ids, true)
 	if !o.initialized {
 		o.applyIntervals(nodesResp.BaseConfig)
 		o.initialized = true
@@ -508,7 +577,7 @@ func (o *Orchestrator) reportMachineStatus(ctx context.Context) {
 		[2]uint64{s.DiskTotal, s.DiskUsed},
 		s.NetInSpeed, s.NetOutSpeed,
 	); err != nil {
-		nlog.Core().Warn("machine status report failed", "error", err)
+		nlog.Use(o.appLog).Warn("machine status report failed", "error", err)
 	}
 }
 
@@ -517,7 +586,7 @@ func (o *Orchestrator) reportMachineStatus(ctx context.Context) {
 func (o *Orchestrator) tryStartWS(ctx context.Context, generation uint64) {
 	hs, err := o.client.HandshakeContext(ctx)
 	if err != nil {
-		nlog.Core().Warn("machine ws handshake failed, REST only", "error", err)
+		nlog.Use(o.appLog).Warn("machine ws handshake failed, REST only", "error", err)
 		return
 	}
 	o.wsDispatchMu.Lock()
@@ -575,10 +644,11 @@ func (o *Orchestrator) tryStartWS(ctx context.Context, generation uint64) {
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	o.wsCancel = wsCancel
 	o.wsEndpoint = hs.WebSocket.WSURL
+	ws.SetLogger(o.appLog)
 	o.ws.Store(ws)
 	go ws.Run(wsCtx)
 
-	nlog.Core().Info("machine: ws mux started")
+	nlog.Use(o.appLog).Info("machine: ws mux started")
 }
 
 func (o *Orchestrator) retireWS() {
@@ -614,7 +684,7 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 			o.requestDiscovery(false)
 			return
 		}
-		nlog.Core().Debug("machine ws event missing node_id, dropping", "type", event.Type)
+		nlog.Use(o.appLog).Debug("machine ws event missing node_id, dropping", "type", event.Type)
 		return
 	}
 
@@ -639,6 +709,7 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		if h := o.nodes[nodeID]; h != nil && h.mailbox == mailbox {
 			h.configEpoch++
 			h.checkKernel = false
+			h.startup.Hold(false)
 		}
 		o.mu.Unlock()
 	}
@@ -647,7 +718,13 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		if event.Type == panel.WSEventSyncConfig {
 			mailbox.Apply(controlplane.Event{Type: controlplane.EventConfigPending})
 		}
-		nlog.Core().Warn("machine ws event translation failed",
+		logger := o.appLog
+		o.mu.Lock()
+		if h := o.nodes[nodeID]; h != nil && h.mailbox == mailbox {
+			logger = h.appLog
+		}
+		o.mu.Unlock()
+		nlog.Use(logger).Warn("machine ws event translation failed",
 			"type", event.Type, "node_id", nodeID, "error", err)
 		return
 	}
@@ -658,6 +735,11 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 func (o *Orchestrator) requestDiscovery(revoked bool) {
 	o.mu.Lock()
 	o.generation++
+	if revoked {
+		o.startup.Discovery(upgradecheck.Unauthorized, nil)
+	} else {
+		o.startup.Discovery(upgradecheck.Discovering, nil)
+	}
 	if revoked {
 		o.stopPending = true
 		for _, h := range o.nodes {

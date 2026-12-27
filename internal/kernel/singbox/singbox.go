@@ -31,6 +31,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/download"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/logevent"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -41,13 +42,17 @@ import (
 // to change credentials without restarting listeners. Other protocols rebuild
 // the instance with rollback on failure.
 type SingBox struct {
-	cfg            config.KernelConfig
-	activeOptions  option.Options
-	lazyCache      adapter.CacheFile
-	cacheScope     *adapter.Scope
-	resourceCtx    context.Context
-	ruleSetTimeout time.Duration
-	publicClient   func(time.Duration, http.RoundTripper) *http.Client
+	appLog                    *nlog.NodeLog
+	logOwner                  logevent.Owner
+	logRuntime                *logevent.Runtime
+	cfg                       config.KernelConfig
+	activeOptions             option.Options
+	logGeneration, logVersion uint64
+	lazyCache                 adapter.CacheFile
+	cacheScope                *adapter.Scope
+	resourceCtx               context.Context
+	ruleSetTimeout            time.Duration
+	publicClient              func(time.Duration, http.RoundTripper) *http.Client
 
 	candidateMu       sync.Mutex
 	cancelPreparation context.CancelFunc
@@ -152,7 +157,7 @@ func parseOptions(ctx context.Context, cfg M) (option.Options, error) {
 	}
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
 	if err != nil {
-		return option.Options{}, fmt.Errorf("parse sing-box options: %w", err)
+		return option.Options{}, fmt.Errorf("%w: %w", kernel.ErrInvalidOptions, err)
 	}
 	return opts, nil
 }
@@ -169,6 +174,15 @@ func (s *SingBox) startOptions(startup context.Context, nodeConfig *model.NodeSp
 	ctx = include.Context(ctx)
 	ctx = service.ContextWith(ctx, policy)
 
+	runtime := logevent.Begin(s.logOwner, "singbox", nodeConfig.Protocol, nodeConfig.ServerPort)
+	if runtime != nil {
+		ctx = boxlog.WithReceiver(ctx, nativeReceiver{runtime})
+		defer func() {
+			if s.logRuntime != runtime {
+				runtime.Phase("failed")
+			}
+		}()
+	}
 	instance, err := box.New(box.Options{
 		Context: ctx,
 		Options: opts,
@@ -178,9 +192,15 @@ func (s *SingBox) startOptions(startup context.Context, nodeConfig *model.NodeSp
 		return fmt.Errorf("create sing-box instance: %w", err)
 	}
 
+	if opts.Log == nil || opts.Log.Disabled || boxlog.FormatLevel(instance.LogFactory().Level()) != opts.Log.Level {
+		cancel()
+		instance.Close()
+		return fmt.Errorf("sing-box log threshold unavailable or inconsistent")
+	}
 	// Preserve cumulative counters across configuration reloads.
 	if s.connTracker == nil {
 		s.connTracker = NewConnTracker(0)
+		s.connTracker.appLog = s.appLog
 		s.statusTracker.Store(s.connTracker)
 	}
 	s.connTracker.userPolicy.Store(s.userPolicy)
@@ -208,6 +228,9 @@ func (s *SingBox) startOptions(startup context.Context, nodeConfig *model.NodeSp
 	policy.Commit(service.FromContext[adapter.CacheFile](ctx), boxlog.NewNOPFactory().Logger())
 	s.activeOptions = opts
 	s.box = instance
+	s.logRuntime = runtime
+	s.logGeneration = nextLogGeneration.Add(1)
+	s.logVersion = 1
 	s.running.Store(true)
 	s.ctx = ctx
 	s.cancel = cancel
@@ -215,7 +238,8 @@ func (s *SingBox) startOptions(startup context.Context, nodeConfig *model.NodeSp
 	s.nodeConfig = nodeConfig
 	s.tls = tls
 
-	nlog.Core().Debug("sing-box started", "users", len(users))
+	runtime.Phase("active")
+	nlog.Use(s.appLog).Debug("sing-box started", "users", len(users))
 	return nil
 }
 
@@ -279,7 +303,7 @@ func (s *SingBox) reloadCandidate(ctx context.Context, nodeConfig *model.NodeSpe
 			s.users = users
 			s.nodeConfig = nodeConfig
 			s.tls = tls
-			nlog.Core().Info("sing-box: routing updated in place")
+			nlog.Use(s.appLog).Info("sing-box: routing updated in place")
 			return nil
 		} else if !errors.Is(err, nativeRoute.ErrRouteRuntimeChange) {
 			return fmt.Errorf("%w: %w", kernel.ErrResourcePreparation, err)
@@ -302,7 +326,7 @@ func (s *SingBox) reloadCandidate(ctx context.Context, nodeConfig *model.NodeSpe
 			return fmt.Errorf("%w: validate refreshed rules: %w", kernel.ErrResourcePreparation, err)
 		}
 	}
-	nlog.Core().Info("sing-box: full reload for listener, accounts, DNS, outbound or platform configuration change")
+	nlog.Use(s.appLog).Info("sing-box: full reload for listener, accounts, DNS, outbound or platform configuration change")
 	previous := s.activeOptions
 	oldNode, oldUsers, oldTLS := s.nodeConfig, s.users, s.tls
 	rollbackPolicy := s.downloadPolicy(oldNode, previous)
@@ -319,7 +343,7 @@ func (s *SingBox) reloadCandidate(ctx context.Context, nodeConfig *model.NodeSpe
 		}
 		// Rebuild only account records. Routing, resolvers, outbounds and
 		// certificates belong to the last applied snapshot, not today's file.
-		accounts, rollbackErr := parseOptions(include.Context(context.Background()), M{"inbounds": []M{buildInbound(oldNode, allowed, oldTLS)}})
+		accounts, rollbackErr := parseOptions(include.Context(context.Background()), M{"inbounds": []M{(configBuilder{s.appLog}).buildInbound(oldNode, allowed, oldTLS)}})
 		if rollbackErr == nil {
 			previous.Inbounds = accounts.Inbounds
 			rollbackErr = s.startOptions(s.resourceCtx, oldNode, allowed, oldTLS, previous, rollbackPolicy)
@@ -381,14 +405,17 @@ func (s *SingBox) stop() {
 		return
 	}
 
+	s.logRuntime.Phase("retiring")
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
 	}
 	if !s.sessions.CloseAndWait() {
-		nlog.Core().Warn("sing-box: session drain timed out; reporting available counters")
+		nlog.Use(s.appLog).Warn("sing-box: session drain timed out; reporting available counters")
 	}
 	s.box.Close()
+	s.logRuntime.Phase("stopped")
+	s.logRuntime = nil
 	if s.cacheScope != nil {
 		s.cacheScope.Close()
 		s.cacheScope = nil
@@ -567,7 +594,7 @@ func updateEncodedUsers[T any](data []byte, update func([]T) error) error {
 // reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
 // Must be called with s.mu held.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
-	inbound := buildInbound(s.nodeConfig, users, s.tls)
+	inbound := (configBuilder{s.appLog}).buildInbound(s.nodeConfig, users, s.tls)
 	if inbound == nil {
 		return s.reloadLocked(s.nodeConfig, users, s.tls)
 	}
@@ -611,7 +638,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		err = fmt.Errorf("live user update unsupported")
 	}
 	if err != nil {
-		nlog.Core().Warn("incremental update unavailable, rebuilding kernel", "tag", tag, "error", err)
+		nlog.Use(s.appLog).Warn("incremental update unavailable, rebuilding kernel", "tag", tag, "error", err)
 		return s.reloadLocked(s.nodeConfig, users, s.tls)
 	}
 
@@ -620,7 +647,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	}
 
 	s.activeOptions.Inbounds = accounts.Inbounds
-	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
+	nlog.Use(s.appLog).Debug("sing-box users hot-swapped", "users", len(users))
 	return nil
 }
 
@@ -641,7 +668,7 @@ func (s *SingBox) CloseConnection(_ context.Context, connID string) error {
 		return fmt.Errorf("not running")
 	}
 	if !ct.CloseByID(connID) {
-		nlog.Core().Debug("CloseConnection: connection not found (already closed?)", "id", connID)
+		nlog.Use(s.appLog).Debug("CloseConnection: connection not found (already closed?)", "id", connID)
 	}
 	return nil
 }
@@ -701,4 +728,9 @@ func routeOnly(old, next option.Options, dir string) bool {
 		delete(r, "rule_set")
 	}
 	return reflect.DeepEqual(left, right)
+}
+
+// SetLogger binds application events before the component starts.
+func (s *SingBox) SetLogger(logger *nlog.NodeLog) {
+	s.appLog = logger
 }

@@ -36,10 +36,14 @@ BACKUP=
 MUTATING=0
 WAS_RUNNING=0
 WAS_ENABLED=0
+STARTUP_ID=
+STARTUP_CLI=
 LOCKED=0
 RC_LOCAL_UPDATED=0
 CRON_UPDATED=0
 LEGACY_FOUND=0
+ROTATE_RULE=/etc/logrotate.d/xboard-node
+WRITE_ROTATION=0
 
 info() { printf '%s\n' "[INFO] $*"; }
 die() { printf '%s\n' "[ERROR] $*" >&2; exit 1; }
@@ -227,6 +231,8 @@ stage_binary() {
     if [ -z "$LOCAL_BINARY" ] && { [ "$VERSION" != "$node_version" ] || [ "$VERSION" != "$cli_version" ]; }; then
         die '节点或 xbctl 的版本与发布标签不匹配'
     fi
+    [ "$node_version" = "$cli_version" ] || die '节点和 xbctl 必须来自同一版本'
+    [ "$("$TMP/$CLI_ASSET" upgrade-check capability 2>/dev/null)" = startup-v1 ] || die '候选版本不支持逐节点启动检查，未替换原程序'
     backend=$("$TMP/$CLI_ASSET" service backend 2>/dev/null) || die '该版本 xbctl 不支持 OpenRC；请安装支持 Alpine 的新版 Release'
     [ "$backend" = openrc ] || die '此安装器要求正在运行的 OpenRC'
 }
@@ -315,10 +321,9 @@ stop_post() {
 }
 OPENRC
     cat > "$TMP/logrotate" <<'ROTATE'
-/var/log/xboard-node/*.log {
-    daily
-    rotate 3
+/var/log/xboard-node/node.log /var/log/xboard-node/error.log {
     size 10M
+    rotate 3
     missingok
     notifempty
     copytruncate
@@ -327,8 +332,90 @@ OPENRC
 ROTATE
 }
 
+# Only byte-identical project rules are eligible for automatic replacement.
+# Never parse a user's rule as shell input or change the system cron policy.
+rotation_owner() {
+    [ ! -L "$ROTATE_RULE" ] || return 1
+    [ -f "$ROTATE_RULE" ] || return 1
+    digest=$(sha256sum "$ROTATE_RULE") || return 1
+    case "${digest%% *}" in
+        efcc55f4179bf1ceb76b16ee322d197f689d5d7cb92c62c8a3f1a613ceacf176) printf '%s\n' legacy ;;
+        6f13b81add217447353883c0c83b6bc0164eed6a0146d5f3a7d6429a7909d72d) printf '%s\n' project ;;
+        *) return 1 ;;
+    esac
+}
+
+legacy_has_other_logs() {
+    affected=0
+    for path in /var/log/xboard-node/*.log; do
+        case "$path" in /var/log/xboard-node/node.log|/var/log/xboard-node/error.log) continue ;; esac
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            # Restrict the notice to the public log directory and a safe basename.
+            name=${path##*/}
+            case "$name" in *[!a-zA-Z0-9._-]*) name='[自定义日志]' ;; esac
+            info "旧通配规则还匹配 /var/log/xboard-node/$name"
+            affected=1
+        fi
+    done
+    [ "$affected" = 1 ]
+}
+
+plan_rotation() {
+    WRITE_ROTATION=0
+    if [ -e "$ROTATE_RULE" ] || [ -L "$ROTATE_RULE" ]; then
+        if ! kind=$(rotation_owner); then
+            info '保留用户的 logrotate 规则，请核对标准流轮转，文件可能持续增长。'
+            return
+        fi
+        if [ "$kind" = project ]; then return; fi
+        if ! logrotate -d -s /dev/null /etc/logrotate.conf >"$TMP/rotate-current" 2>&1; then
+            info '原有 logrotate 配置无效或有重复规则，保留现状。原始日志可能持续增长。'
+            return
+        fi
+        if legacy_has_other_logs; then
+            info '保留旧通配规则。请先为这些日志安排轮转，再将规则缩小到 node.log 和 error.log。'
+            return
+        fi
+    fi
+    # Check the candidate in isolation. For a fresh install also test it
+    # together with the current global include tree to catch duplicates.
+    if ! logrotate -d -s /dev/null "$TMP/logrotate" >"$TMP/rotate-check" 2>&1 ||
+       { [ ! -e "$ROTATE_RULE" ] && ! logrotate -d -s /dev/null /etc/logrotate.conf "$TMP/logrotate" >>"$TMP/rotate-check" 2>&1; }; then
+        info 'logrotate 检查失败或有重复规则，保留现状。标准流文件可能持续增长。'
+        return
+    fi
+    WRITE_ROTATION=1
+}
+
+check_rotation() {
+    if ! rc-service crond status >/dev/null 2>&1; then
+        info 'crond 未运行，原始日志可能持续增长。请核对定时任务。'
+    elif [ ! -x /etc/periodic/daily/logrotate ] ||
+         ! crontab -l 2>/dev/null | grep -Eq '^[[:space:]]*[^#[:space:]].*run-parts[[:space:]]+/etc/periodic/daily'; then
+        info '未确认 logrotate 每日调度入口，原始日志可能持续增长。请核对本机调度。'
+    fi
+    if ! logrotate -d -s /dev/null /etc/logrotate.conf >"$TMP/rotate-final" 2>&1 ||
+       ! grep -Fq '/var/log/xboard-node/node.log' "$TMP/rotate-final" ||
+       ! grep -Fq '/var/log/xboard-node/error.log' "$TMP/rotate-final"; then
+        info '未确认 node.log 和 error.log 的有效规则，请核对日志轮转，文件可能持续增长。'
+    fi
+}
+
+remove_rotation() {
+    if ! kind=$(rotation_owner); then
+        if [ -e "$ROTATE_RULE" ] || [ -L "$ROTATE_RULE" ]; then info '保留本地 logrotate 策略。'; fi
+        return 0
+    fi
+    if [ "$kind" = legacy ] && legacy_has_other_logs; then
+        info '旧通配规则仍管理其他文件，保留本地策略。'
+        return
+    fi
+    rm -f "$ROTATE_RULE"
+}
+
 managed_files() {
-    printf '%s\n' "$BIN" "$CLI" "$ROOT/config.yml" "$ROOT/install-meta.json" "$LAUNCHER" "$SERVICE" "$VERSION_FILE" "$MANAGER" "$OLD_MANAGER" /etc/logrotate.d/xboard-node \
+    if [ "$WRITE_ROTATION" = 1 ]; then printf '%s\n' "$ROTATE_RULE"; fi
+    printf '%s\n' "$BIN" "$CLI" "$ROOT/config.yml" "$ROOT/install-meta.json" "$LAUNCHER" "$SERVICE" "$VERSION_FILE" "$MANAGER" "$OLD_MANAGER" \
         "$ROOT/xboard-node-run.sh" "$ROOT/xboard-node.pid"
 }
 
@@ -458,28 +545,97 @@ restore_legacy_boot() {
     fi
 }
 
-rollback() {
-    info '安装未完成，正在恢复旧程序、配置和服务状态。'
-    rc-service xboard-node stop >/dev/null 2>&1 || :
-    managed_files | while IFS= read -r path; do
-        rm -f "$path.alpine-new"
-        if [ -f "$BACKUP$path" ]; then
-            cp -p "$BACKUP$path" "$path.alpine-restore"
-            mv -f "$path.alpine-restore" "$path"
-        else
-            rm -f "$path"
-        fi
+arm_startup() {
+    STARTUP_CLI=$1
+    STARTUP_ID=
+    if [ "$2" = rollback ] && [ "$("$STARTUP_CLI" upgrade-check capability 2>/dev/null)" != startup-v1 ]; then
+        return 0
+    fi
+    STARTUP_ID=$("$STARTUP_CLI" upgrade-check begin --config "$ROOT/config.yml") || return 1
+    [ -n "$STARTUP_ID" ]
+}
+
+cancel_startup() {
+    if [ -n "$STARTUP_ID" ]; then
+        "$STARTUP_CLI" upgrade-check cancel --id "$STARTUP_ID" || return 1
+        STARTUP_ID=
+    fi
+}
+
+stable_child() {
+    tries=0
+    previous_pid=
+    while [ "$tries" -lt 5 ]; do
+        sleep 1
+        rc-service xboard-node status >/dev/null 2>&1 || return 1
+        current_pid=$(node_pid) || return 1
+        if [ -n "$previous_pid" ] && [ "$previous_pid" != "$current_pid" ]; then return 1; fi
+        previous_pid=$current_pid
+        tries=$((tries + 1))
     done
+}
+
+confirm_startup() {
+    if ! stable_child; then
+        if [ -n "$STARTUP_ID" ]; then "$STARTUP_CLI" upgrade-check failure --id "$STARTUP_ID" || :; fi
+        if [ "$1" = rollback ]; then
+            printf '%s\n' '[ERROR] 旧文件已恢复，但旧服务未能稳定运行。' >&2
+        else
+            printf '%s\n' '[ERROR] 节点进程已退出或反复重启，未通过启动检查。' >&2
+        fi
+        return 1
+    fi
+    if [ -z "$STARTUP_ID" ]; then
+        [ "$1" = rollback ] || return 1
+        info '旧服务已稳定运行，节点业务待确认，请逐个检查原绑定。'
+        return 0
+    fi
+    if ! "$STARTUP_CLI" upgrade-check wait --manager openrc --id "$STARTUP_ID" --identity "$previous_pid"; then
+        if [ "$1" = rollback ]; then
+            printf '%s\n' '[ERROR] 旧服务启动后未通过逐节点核验，请检查原绑定。' >&2
+        fi
+        return 1
+    fi
+    cancel_startup || return 1
+    if [ "$1" = rollback ]; then info '旧服务已恢复，应运行节点已通过启动核验。'; fi
+}
+
+rollback() {
+    info "安装未完成，正在恢复旧程序、配置和服务状态。备份保存在 $BACKUP"
+    rc-service xboard-node stop >/dev/null 2>&1 || :
+    if ! managed_files | while IFS= read -r path; do
+        rm -f "$path.alpine-new" || exit 1
+        if [ -f "$BACKUP$path" ]; then
+            cp -p "$BACKUP$path" "$path.alpine-restore" && mv -f "$path.alpine-restore" "$path" || exit 1
+        else
+            rm -f "$path" || exit 1
+        fi
+    done; then
+        printf '%s\n' '[ERROR] 回滚失败，旧文件未能完整恢复。' >&2
+        return 1
+    fi
     if [ "$WAS_ENABLED" = 1 ]; then rc-update add xboard-node default >/dev/null 2>&1 || :
     else rc-update del xboard-node default >/dev/null 2>&1 || :; fi
+    if [ -e /etc/runlevels/default/xboard-node ]; then enabled=1; else enabled=0; fi
+    if [ "$enabled" != "$WAS_ENABLED" ]; then printf '%s\n' '[ERROR] 开机自启状态未能恢复。' >&2; fi
     restore_legacy_boot
     if [ "$WAS_RUNNING" = 1 ]; then
         rc-service xboard-node zap >/dev/null 2>&1 || :
+        if ! arm_startup "$CLI" rollback; then
+            STARTUP_ID=
+            info '无法建立旧版本就绪检查，将仅核实进程稳定性。'
+        fi
         if ! rc-service xboard-node start; then
             printf '%s\n' '[ERROR] 旧文件已恢复，但旧服务启动失败，请检查日志。' >&2
+            return 1
         fi
+        confirm_startup rollback || return 1
+    elif rc-service xboard-node status >/dev/null 2>&1; then
+        printf '%s\n' '[ERROR] 原服务应保持停止，请检查实际状态。' >&2
+        return 1
+    else
+        info '原文件已恢复，服务保持停止。'
     fi
-    info "备份保存在 $BACKUP"
 }
 
 finish() {
@@ -487,7 +643,11 @@ finish() {
     trap - 0 INT TERM
     set +e
     if [ -n "${TTY_STATE:-}" ]; then stty "$TTY_STATE" <&3; printf '\n' >&3; fi
-    if [ "$MUTATING" = 1 ]; then rollback; fi
+    cancel_startup || info '未能清理候选版本启动请求。'
+    if [ "$MUTATING" = 1 ]; then
+        rollback
+        cancel_startup || info '未能清理旧版本启动请求。'
+    fi
     if [ -n "$TMP" ]; then rm -rf -- "$TMP"; fi
     if [ "$LOCKED" = 1 ]; then rmdir "$LOCK"; fi
     exit "$result"
@@ -527,6 +687,11 @@ install_or_upgrade() {
     fi
     cat "$TMP/config-error" >&2
     if [ "$EXPECT_EMPTY" = 1 ] && [ "$deployment" != empty ]; then die '当前仍有绑定，已中止升级'; fi
+    mkdir -p "$ROOT"
+    "$TMP/$CLI_ASSET" upgrade-check preflight --manager openrc --node "$TMP/$ASSET" \
+        --config "$target_config" --credentials "$ROOT/credentials.env" --installed-config "$ROOT/config.yml" \
+        --working-dir "$ROOT" || die '候选版本预检失败，未更换文件'
+    plan_rotation
     snapshot
     MUTATING=1
     if [ "$WAS_RUNNING" = 1 ]; then rc-service xboard-node stop; fi
@@ -538,7 +703,8 @@ install_or_upgrade() {
     if [ "$WRITE_CONFIG" = 1 ]; then atomic_install "$TMP/config.yml" "$ROOT/config.yml" 600; fi
     atomic_install "$TMP/launcher" "$LAUNCHER" 700
     atomic_install "$TMP/service" "$SERVICE" 755
-    atomic_install "$TMP/logrotate" /etc/logrotate.d/xboard-node 644
+    if [ "$WRITE_ROTATION" = 1 ]; then atomic_install "$TMP/logrotate" "$ROTATE_RULE" 644; fi
+    check_rotation
     atomic_install "$TMP/install-alpine.sh" "$MANAGER" 755
     rm -f "$OLD_MANAGER"
     printf '%s\n' "$VERSION" > "$TMP/release"
@@ -560,35 +726,22 @@ install_or_upgrade() {
         info '请先手动编辑 /etc/xboard-node/config.yml 进行节点配置（务必修改默认密码/端口或替换为所需协议配置）。'
         info "配置示例可查看项目官网：$STANDALONE_DOC_URL"
         info '配置完成后请执行：xbctl enable && xbctl start'
-        info '管理与日志：xbctl status / xbctl service restart / xbctl service logs'
+        info '管理命令包括 xbctl status 和 xbctl service restart。'
+        info '在终端运行 xbctl log 按节点查看脱敏历史。xbctl service logs 查看原始服务日志，可能含敏感信息。'
         info "回退备份：$BACKUP"
         return
     fi
     if [ "$ACTION" != upgrade ]; then rc-update add xboard-node default; fi
     rc-service xboard-node zap >/dev/null 2>&1 || :
+    arm_startup "$TMP/$CLI_ASSET" candidate || die '无法创建候选版本启动请求'
     rc-service xboard-node start
-    # Require a stable real child, not just a live supervisor waiting to respawn.
-    tries=0
-    previous_pid=
-    while [ "$tries" -lt 5 ]; do
-        sleep 1
-        rc-service xboard-node status >/dev/null 2>&1 || die '服务未稳定运行，请检查 /var/log/xboard-node/'
-        current_pid=$(node_pid) || die '节点程序已退出；未将看门狗存活误判为安装成功，正在回滚'
-        if [ -n "$previous_pid" ] && [ "$previous_pid" != "$current_pid" ]; then
-            die '节点程序在启动检查期间反复退出，正在回滚'
-        fi
-        previous_pid=$current_pid
-        tries=$((tries + 1))
-    done
+    confirm_startup candidate || die '节点启动核验失败，正在回滚'
     MUTATING=0
     info '安装完成，OpenRC 服务已通过启动检查。'
     cat "$TMP/version.txt"
-    info '进程已启动；面板连接和节点下发情况请查看 xbctl service logs。'
+    info '进程已启动。在终端运行 xbctl log 查看节点历史，xbctl service logs 查看可能含敏感信息的服务原文。'
     info '配置：/etc/xboard-node/config.yml；管理：xbctl status / service restart / upgrade'
     info "回退备份：$BACKUP"
-    if ! rc-service crond status >/dev/null 2>&1; then
-        info 'crond 未运行，日志轮转暂不会定时执行；可按需启用 crond。'
-    fi
 }
 
 uninstall() {
@@ -600,7 +753,8 @@ uninstall() {
     if [ -x "$BIN" ] && [ -d /run/xboard-node/port-hopping ]; then
         "$BIN" --cleanup-port-hopping --require-stopped || die 'HY2 转发规则清理失败，保留程序供后续恢复'
     fi
-    rm -f "$BIN" "$CLI" "$SERVICE" "$LAUNCHER" "$MANAGER" "$OLD_MANAGER" "$VERSION_FILE" "$ROOT/install-meta.json" /etc/logrotate.d/xboard-node
+    rm -f "$BIN" "$CLI" "$SERVICE" "$LAUNCHER" "$MANAGER" "$OLD_MANAGER" "$VERSION_FILE" "$ROOT/install-meta.json"
+    remove_rotation
     if [ -L /usr/bin/xbctl ] && [ "$(readlink /usr/bin/xbctl)" = "$CLI" ]; then rm -f /usr/bin/xbctl; fi
     if [ "$PURGE" = 1 ]; then
         [ "$ROOT" = /etc/xboard-node ] || die '配置目录不正确，未清理'

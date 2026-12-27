@@ -11,21 +11,25 @@ import (
 
 // LoadCustomConfig reads a custom config file (JSON or YAML) and returns it
 // as a generic map. Returns nil if path is empty or file does not exist.
-func LoadCustomConfig(path string) (map[string]any, error) {
+func LoadCustomConfig(path string) (map[string]any, error) { return LoadCustomConfigFor(path, nil) }
+
+func LoadCustomConfigFor(path string, logger *nlog.NodeLog) (map[string]any, error) {
 	if path == "" {
 		return nil, nil
 	}
 
-	result, err := ReadCustomConfig(path)
+	result, err := readCustomConfig(path, logger)
 	if os.IsNotExist(err) {
-		nlog.Core().Warn("custom config file not found, skipping", "path", path)
+		nlog.Use(logger).Warn("custom config file not found, skipping", "path", path)
 		return nil, nil
 	}
 	return result, err
 }
 
 // ReadCustomConfig requires a readable regular file for a configured path.
-func ReadCustomConfig(path string) (map[string]any, error) {
+func ReadCustomConfig(path string) (map[string]any, error) { return readCustomConfig(path, nil) }
+
+func readCustomConfig(path string, logger *nlog.NodeLog) (map[string]any, error) {
 	data, err := config.ReadRegularFile(path)
 	if err != nil {
 		return nil, err
@@ -63,7 +67,7 @@ func ReadCustomConfig(path string) (map[string]any, error) {
 			}
 		}
 	}
-	nlog.Core().Info("loaded custom config", "path", path, "keys", mapKeys(result))
+	nlog.Use(logger).Info("loaded custom config", "path", path, "keys", mapKeys(result))
 	return result, nil
 }
 

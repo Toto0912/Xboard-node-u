@@ -84,8 +84,11 @@ func loadInstallMeta(path string) (*installMeta, error) {
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		code, message := logExit(err)
+		if message != "" {
+			fmt.Fprintln(os.Stderr, message)
+		}
+		os.Exit(code)
 	}
 }
 
@@ -104,7 +107,7 @@ func run(args []string) error {
 	case "service":
 		return runService(args[1:])
 	case "logs", "log":
-		return runService(append([]string{"logs"}, args[1:]...))
+		return runLogs(args[1:])
 	case "health":
 		return runHealth()
 	case "bind":
@@ -119,6 +122,8 @@ func run(args []string) error {
 		return runBind(append([]string{"remove-machine"}, args[1:]...))
 	case "start", "stop", "restart", "enable", "disable":
 		return runService(args)
+	case "upgrade-check":
+		return runUpgradeCheck(args[1:])
 	case "upgrade":
 		return runUpgrade(args[1:])
 	case "uninstall":
@@ -158,7 +163,13 @@ func printUsage() {
 
 shortcuts:
   xbctl start|stop|restart        = xbctl service start|stop|restart
-  xbctl log|logs                  = xbctl service logs
+  xbctl log|logs                 interactive node history (TTY only)
+  xbctl log view                 read local history without a menu
+    --instance ID [--node N] | --node N | --binding ID | --process | --all
+    [--source kernel|node-u] [--level debug|info|warn|error|fatal|panic]
+    [-n 1..10000] [-f] [--output text|jsonl]    (0 only with -f)
+  xbctl service logs [options]   raw service logs, may include sensitive information
+  xbctl log|logs [old options]   raw backend, also the default outside a TTY
   xbctl bind-node ...             = xbctl bind add-node ...
   xbctl bind-machine ...          = xbctl bind add-machine ...
   xbctl unbind-node ...           = xbctl bind remove-node ...
@@ -364,7 +375,7 @@ func runUpgrade(args []string) error {
 	}
 	var healthPort int
 	var previousState string
-	prepare := func() error {
+	prepare := func(node, cli string) error {
 		serviceDirectory, err := systemdWorkingDirectory()
 		if err != nil {
 			return err
@@ -383,7 +394,7 @@ func runUpgrade(args []string) error {
 		default:
 			return fmt.Errorf("service state is changing (%s), retry when settled", previousState)
 		}
-		return nil
+		return verifyStagedUpgrade(node, cli, serviceDirectory)
 	}
 	installedVersion := ""
 	installerPath := filepath.Join(defaultInstallRoot, "install.sh")
@@ -412,24 +423,13 @@ func runUpgrade(args []string) error {
 		return nil
 	}
 	if err := upgradeRelease(nil, base, requested, runtime.GOARCH, filepath.Dir(defaultBinaryPath), installerPath, prepare, record, func(rollback bool) error {
-		if rollback && previousState != "active" {
-			return restoreStoppedService(previousState)
-		}
-		if !rollback && healthPort < 0 {
-			if previousState == "active" {
-				return runCommand("systemctl", "stop", serviceName)
-			}
-			return nil
-		}
-		if err := runCommand("systemctl", "daemon-reload"); err != nil {
-			return err
-		}
-		if err := runCommand("systemctl", "restart", serviceName); err != nil {
-			return err
-		}
-		return observeInstalledStart(healthPort)
+		return restartForUpgrade(rollback, healthPort, previousState)
 	}); err != nil {
 		return err
+	}
+	if healthPort < 0 {
+		fmt.Printf("Program updated (version: %s). No bindings, service stopped. Node readiness not checked.\n", installedVersion)
+		return nil
 	}
 	fmt.Printf("Upgrade complete (version: %s)\n", installedVersion)
 	return nil
@@ -851,9 +851,15 @@ func (d deploymentStatus) reportHealthError() {
 	}
 }
 
+// Keep configuration discovery independent of health checks. Reading
+// logs must not initiate any connections.
+func installedConfig() (*config.RootConfig, error) {
+	return readDeployment(defaultConfigPath, defaultCredentialsPath, defaultConfigPath)
+}
+
 func installedDeployment() (deploymentStatus, error) {
 	d := deploymentStatus{state: serviceState(), health: "unknown"}
-	root, err := readDeployment(defaultConfigPath, defaultCredentialsPath, defaultConfigPath)
+	root, err := installedConfig()
 	if err != nil {
 		return d, fmt.Errorf("read deployed configuration: %w", err)
 	}

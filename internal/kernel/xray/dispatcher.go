@@ -54,7 +54,7 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 		activeIPs: make(map[string]map[string]int),
 	}
 	globalLimitDispatcher.Store(ld)
-	nlog.Core().Debug("xray: limit dispatcher installed")
+	nlog.FromContext(ctx).Debug("xray: limit dispatcher installed")
 	return ld, nil
 }
 
@@ -66,6 +66,7 @@ func limitDispatcherFactory(ctx context.Context, config interface{}) (interface{
 // intact, so the dispatcher is limited to gate-keeping and safe connection
 // lifecycle bookkeeping.
 type LimitDispatcher struct {
+	appLog    *nlog.NodeLog
 	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
 
@@ -171,7 +172,7 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 
 	if d.checkDeviceLimit(email, sourceIP, isTCP, policyLimit) {
 		policy.NoteDeviceLimitRejection()
-		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
+		nlog.Use(d.appLog).Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
 		return "", "", false, errors.New("device limit exceeded for " + email)
 	}
 	return email, sourceIP, isTCP, nil
@@ -423,7 +424,7 @@ func (d *LimitDispatcher) ResetConns() {
 	defer cancel()
 	for _, owner := range owners {
 		if err := owner.Retire(ctx); err != nil {
-			nlog.Core().Warn("mux retirement on shutdown", "error", err)
+			nlog.Use(d.appLog).Warn("mux retirement on shutdown", "error", err)
 		}
 	}
 	d.connCount.Store(0)

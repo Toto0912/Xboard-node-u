@@ -2,20 +2,26 @@
 
 基于 [Xboard-Node](https://github.com/cedar2025/Xboard-Node) 的双内核节点后端，支持 Xboard 面板的机器模式、单节点模式，以及无面板独立运行。
 
-| 内核 | 当前源码内置版本 |
+| 内核 | xboard-node-u v2.5.2 内置版本 |
 | --- | --- |
-| sing-box | 1.14.9（含 Xboard 兼容补丁） |
+| sing-box | 1.14.11（含 Xboard 兼容补丁） |
 | Xray-core | 26.11.9（含 Xboard 兼容补丁） |
 
-节点与 Xboard-u 面板协商使用批次流量上报，接入未提供该功能的面板时仍可使用旧协议。已安装节点可运行 `xboard-node -v` 查看实际内置的内核版本。
+两套内核已嵌入程序，无需另装。运行 `xboard-node -v` 可查看节点程序和内核版本。节点与 Xboard-u 面板协商使用批次流量上报，接入未提供该功能的面板时仍可使用旧协议。
 
-两套内核已嵌入程序，无需另装内核。历史版本 v2.4.7 内置 sing-box 1.14.7。
+> [!WARNING]
+> **通过 systemd 或 OpenRC 部署的节点，若版本低于 v2.5.2，请先用 [v2.5.2 安装脚本](docs/UPGRADE-v2.5.2.md#首次升级)完成升级。**
+>
+> **v2.5.2 及以上版本可直接运行 `xbctl upgrade` 升级到后续正式版。**
+>
+> **Docker 用户请按[容器升级步骤](docs/UPGRADE-v2.5.2.md#docker-compose)操作。**
 
 ## 二次开发功能
 
 [v2.4 起的二次开发功能说明](docs/v2.4%20-%20lastest%20二次开发功能说明.md)\
 [v1.0 - v2.3 二次开发功能说明](docs/v1.0%20-%20v2.3%20二次开发功能说明.md)
 
+- [v2.5.2](docs/releases/v2.5.2.md) **[⚠️ 升级前必读](docs/UPGRADE-v2.5.2.md)**　升级至 sing-box 1.14.11，新增[节点版本上报](docs/v2.4%20-%20lastest%20二次开发功能说明.md#节点版本上报)（需搭配 Xboard-u v2.5.2），支持[按节点查看应用和双内核日志](docs/v2.4%20-%20lastest%20二次开发功能说明.md#按节点查看日志)。
 - [v2.5.0](docs/releases/v2.5.0.md) 升级至 sing-box 1.14.9，改进本地规则集监听、设备限制统计和多实例绑定，补充独立运行示例。
 - v2.4.2 新增带回执的流量批次上报、机器子节点切换 XHTTP 时自动改用 Xray，并加固授权热更新、升级校验、证书续签与 VLESS TCP 限速。
 - v2.3.0 新增 [HY2 端口跳跃与自动转发](docs/HY2-PORT-HOPPING.md)，两种内核、三种运行模式共用范围管理及规则清理。
@@ -43,6 +49,8 @@ apk add --no-cache curl ca-certificates && curl -fsSL https://github.com/Toto091
 
 ## Docker Compose 配置热更新
 
+升级镜像前，请按[容器升级步骤](docs/UPGRADE-v2.5.2.md#docker-compose)用候选镜像预检。换版后逐个核实节点，保留旧镜像和原数据以便回退。
+
 使用仓库的 [Compose 示例](compose.yaml) 时，**直接在宿主机编辑 `./config/config.yml`**（路径相对于 `compose.yaml`）。保存后，节点会自动检测配置变化，通常无需重建容器。
 
 新版示例挂载整个 `./config` 目录。有些编辑器保存时会用新文件替换原文件。旧版只挂载 `config.yml`，容器可能仍在读取旧文件，导致修改不生效。
@@ -59,9 +67,25 @@ apk add --no-cache curl ca-certificates && curl -fsSL https://github.com/Toto091
 
 如果继续使用单文件挂载，遇到保存后配置未生效的情况，也可用上面的命令重建节点容器。
 
+**容器日志轮转**
+
+新示例让 Docker 用 `json-file` 管理标准输出和标准错误，两个流合计保留 3 个文件，每个文件约 10 MiB。已有 `local`、`journald` 或集中采集方案时，请保留原策略。使用 `docker run` 新建容器的示例如下，先在当前目录准备好配置和可写数据目录。
+
+```sh
+docker run -d --name xboard-node --network host \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
+  -v "$PWD/config:/etc/xboard-node/config:ro" \
+  -v "$PWD/data:/etc/xboard-node/data" \
+  xboard-node:local -c /etc/xboard-node/config/config.yml
+```
+
+修改日志驱动需要重建容器，单独 `restart` 不生效。升级前请先核对挂载、旧日志保留要求和当前采集方式。[迁移步骤、历史持久化和回退](docs/LOGGING.md#docker)。
+
 ## 从源码构建
 
 在 Git 检出目录中运行 `make build`，它会下载固定版本的内核、校验提交并应用补丁。
+
+Make 和 Docker 默认包含 `http2legacy`。使用 Go 1.27 或更高版本自定义构建标签时，请保留该标签，以维持 sing-box 1.14 的 HTTP/2 连接复用和重置行为。
 
 使用发行附件 `source-with-kernels.tar.gz` 时，请先用同版 `SHA256SUMS.txt` 核对归档。此包已包含打好补丁的内核。请在空目录解压，随后在含 `Makefile` 的目录执行以下命令，即可使用正式构建标签生成本机架构的节点和 `xbctl`。首次构建仍需下载其他 Go 模块。
 
@@ -88,27 +112,30 @@ Make 和 Docker 固定使用 `GOWORK=off GOFLAGS=-mod=readonly`，忽略外层�
 
 ## 常用管理命令
 
-以下命令以 root 执行，普通用户按需添加 `sudo`：
+使用自定义 sing-box 路由或 DNS 的部署，升级前请核对[规则迁移示例](docs/CUSTOM-CONFIG.md#升级到-sing-box-11411)。默认规则无需修改。安装器预检、逐节点核验和失败回退见[升级指南](docs/UPGRADE-v2.5.2.md)。
+
+以下命令以 root 执行，普通用户按需添加 `sudo`。
 
 ```sh
 xbctl help       # 查看帮助
 xbctl status     # 查看运行状态
+xboard-node -v   # 查看节点程序和两套内核的版本
 xbctl version    # 查看管理工具版本
 xbctl list       # 查看实例列表
 xbctl start      # 启动服务
 xbctl stop       # 停止服务
 xbctl restart    # 重启服务
-xbctl log        # 查看日志
-xbctl upgrade    # 升级到最新正式版
+xbctl log        # 在交互终端按节点查看日志
+xbctl upgrade    # 适用于 v2.5.2 及以上版本，升级到最新正式版
 ```
 
 执行 `xbctl upgrade` 时，在线升级会校验同一发行标签的文件，并刷新本机安装器（OpenRC 的 `install-alpine.sh`、systemd 已保存的 `install.sh`）。
 
 使用自编译程序时，通过 `--binary` 和 `--xbctl-binary` 指定本地文件。OpenRC 离线升级还需要 `--checksums`。
 
-systemd 节点保留绑定时，升级成功会启动服务。已移除最后一个绑定且服务已停止时，升级只更新文件，随后可重新绑定。升级失败会恢复原程序和升级前的运行状态。
+保留非空绑定时，受管升级成功会启动服务。已移除最后一个绑定且服务已停止时，升级只更新文件。新安装器会在重启后核验本次启动的节点，遇到失败尝试回滚一次。请按提示分别确认程序、服务和节点状态。旧版本可能只支持进程检查，`/healthz` 返回 200 也需核实实际收发。
 
-OpenRC 的升级备份保存在 `/etc/xboard-node/backups/alpine-*/`，直接运行 `install.sh upgrade` 的备份保存在 `/etc/xboard-node/backups/YYYYMMDD-HHMMSS/`。确认新版运行正常后，可按日期删除旧备份子目录。systemd 的 `xbctl upgrade` 成功后会自动清理 `/usr/local/bin/` 下的 `xboard-node.bak` 和 `xbctl.bak`。
+OpenRC 的升级备份保存在 `/etc/xboard-node/backups/alpine-*/`，直接运行 `install.sh upgrade` 的备份保存在 `/etc/xboard-node/backups/YYYYMMDD-HHMMSS/`。确认新版运行正常后，可按日期删除旧备份子目录。systemd 的 `xbctl upgrade` 成功后会自动清理 `/usr/local/bin/` 下的 `xboard-node.bak` 和 `xbctl.bak`。回滚成功时 `.bak` 也可能已被还原到原路径，升级前请另存独立备份。
 
 ## 无面板独立运行（裸核运行）
 

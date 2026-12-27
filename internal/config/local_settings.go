@@ -9,7 +9,7 @@ import (
 
 func BuildLocalSettings(instances []*Config, dir string, inventory map[string]MachineRuntime) ([]LocalFileSettings, error) {
 	var files []LocalFileSettings
-	for _, instance := range instances {
+	for i, instance := range instances {
 		nodes := instance.ExpandNodes()
 		runtime, known := MachineRuntime{}, false
 		if instance.IsMachineMode() {
@@ -43,7 +43,8 @@ func BuildLocalSettings(instances []*Config, dir string, inventory map[string]Ma
 				}
 				check.SyntaxOnly = (rootOnly && (known || node.Kernel.Type != "xray")) || node.Kernel.Type == ""
 				if !known && rootOnly && NeedsMachineRuntime(instance) {
-					fmt.Fprintf(os.Stderr, "instance %s: child inventory unavailable; checking shared local inputs only\n", instance.InstanceID)
+					// Auto-generated instance IDs may include the panel host.
+					fmt.Fprintf(os.Stderr, "instance #%d: child inventory unavailable; checking shared local inputs only\n", i+1)
 				}
 			}
 			// Pass only effective local inputs. DNS providers validate presence,

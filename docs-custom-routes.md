@@ -78,6 +78,7 @@ Xray 规则用 outboundTag 引用出站，或用 balancerTag 引用负载均衡�
 - Xray 的 outboundTag/localPort 不能交给 Sing-box；Sing-box 的 action/outbound 不能交给 Xray。
 - 出站引用区分大小写。节点端检查面板与本地附加出站，未知引用拒绝应用；Sing-box 逻辑规则的内部条件也会检查格式。
 - 非路由动作（例如 sniff/reject）不强制附加 outbound，原生字段保留。错误的版本专属参数仍可能被实际内核拒绝，不能把面板“保存成功”等同于服务端“应用成功”。
-- 只下发服务端，不进入客户端订阅；已有数据无需迁移。旧配置若一直引用不存在的标签，升级后会明确报错，应先修正标签。
+- 自定义路由只下发到服务端，不进入客户端订阅。升级前请修正不存在的标签，并核对[sing-box 1.14.11 动作与字段](docs/CUSTOM-CONFIG.md#升级到-sing-box-11411)。例如 `reject` 或 `route-options` 不应携带多余的 `outbound`。请保留普通路由选择目标所需的字段。
+- 面板下发的 `custom_routes` 只有在节点获得配置后才能合并验证。本地预检通过后，还应确认[每个绑定的启动状态](docs/UPGRADE-v2.5.2.md#如何判断升级结果)。
 
 参考：[Sing-box 规则](https://sing-box.sagernet.org/configuration/route/rule/)、[Sing-box 动作](https://sing-box.sagernet.org/configuration/route/rule_action/)、[Xray 路由](https://xtls.github.io/config/routing.html#ruleobject)。

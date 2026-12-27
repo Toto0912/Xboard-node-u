@@ -15,5 +15,5 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println("sing-box v1.14.9 + Xboard compatibility patch ready")
+	fmt.Println("sing-box", kernel.Tag, "+ Xboard compatibility patch ready")
 }

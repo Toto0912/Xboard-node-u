@@ -100,6 +100,7 @@ type WSClientConfig struct {
 // Authentication is done via query parameters (token + node_id) during the
 // WebSocket handshake — no separate auth step needed.
 type WSClient struct {
+	appLog   *nlog.NodeLog
 	wsURL    string // base WS URL, e.g. ws://panel.example.com:8076
 	token    string
 	nodeID   int
@@ -167,7 +168,7 @@ func (w *WSClient) Run(ctx context.Context) {
 		}
 
 		if err != nil {
-			nlog.Core().Warn("ws disconnected", "error", err)
+			nlog.Use(w.appLog).Warn("ws disconnected", "error", err)
 			if !wasConnected {
 				w.notifyStatus(false)
 			}
@@ -215,7 +216,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	u.RawQuery = q.Encode()
 
-	nlog.Core().Debug("ws connecting", "host", u.Host)
+	nlog.Use(w.appLog).Debug("ws connecting", "host", u.Host)
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
@@ -237,7 +238,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 		return fmt.Errorf("read auth response: %w", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(w.readIdle))
-	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "bytes", len(firstMsg.Data))
+	nlog.Use(w.appLog).Debug("ws recv", "event", firstMsg.Event, "bytes", len(firstMsg.Data))
 
 	if firstMsg.Event == "error" {
 		var errData struct {
@@ -287,13 +288,13 @@ func (w *WSClient) connect(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return
 			}
-			nlog.Core().Debug("ws recv", "event", msg.Event, "bytes", len(msg.Data))
+			nlog.Use(w.appLog).Debug("ws recv", "event", msg.Event, "bytes", len(msg.Data))
 			w.handleMessage(msg)
 			if msg.Event == "ping" {
 				select {
 				case writeCh <- wsMessage{Event: "pong"}:
 				default:
-					nlog.Core().Warn("ws write channel full, skipping pong")
+					nlog.Use(w.appLog).Warn("ws write channel full, skipping pong")
 				}
 			}
 		}
@@ -323,13 +324,13 @@ func (w *WSClient) connect(ctx context.Context) error {
 				select {
 				case writeCh <- msg:
 				default:
-					nlog.Core().Warn("ws write channel full, skipping status push (network slow?)")
+					nlog.Use(w.appLog).Warn("ws write channel full, skipping status push (network slow?)")
 				}
 			}
 
 		case msg := <-writeCh:
 			// Perform the actual network write asynchronously in this loop.
-			nlog.Core().Debug("ws send", "event", msg.Event, "bytes", len(msg.Data))
+			nlog.Use(w.appLog).Debug("ws send", "event", msg.Event, "bytes", len(msg.Data))
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(msg); err != nil {
 				return fmt.Errorf("write: %w", err)
@@ -342,10 +343,10 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 	switch msg.Event {
 	case "ping":
 		// Server ping — handled by the pong timer reset above
-		nlog.Core().Debug("ws received ping")
+		nlog.Use(w.appLog).Debug("ws received ping")
 
 	case "auth.success":
-		nlog.Core().Debug("ws auth confirmed")
+		nlog.Use(w.appLog).Debug("ws auth confirmed")
 
 	case WSEventSyncConfig, WSEventConfigPending:
 		w.handleDataEvent(msg)
@@ -363,7 +364,7 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 		w.handleDataEvent(msg)
 
 	default:
-		nlog.Core().Debug("ws unknown event", "event", msg.Event)
+		nlog.Use(w.appLog).Debug("ws unknown event", "event", msg.Event)
 	}
 }
 
@@ -394,7 +395,7 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		}
 		event.NodeID = id
 	case WSEventSyncConfig:
-		nlog.Core().Debug("ws sync config event received")
+		nlog.Use(w.appLog).Debug("ws sync config event received")
 		var envelope struct {
 			NodeID json.RawMessage `json:"node_id"`
 			Config json.RawMessage `json:"config"`
@@ -415,24 +416,24 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		}
 		if err != nil || !addressed || (w.cfg.MachineID > 0 && event.NodeID == 0) {
 			event.Type, event.Config = WSEventConfigPending, nil
-			nlog.Core().Warn("ws: incompatible or unaddressed configuration", "node_id", event.NodeID)
+			nlog.Use(w.appLog).Warn("ws: incompatible or unaddressed configuration", "node_id", event.NodeID, "error", err)
 		}
 
 	case WSEventSyncUsers:
-		nlog.Core().Debug("ws sync users event received")
+		nlog.Use(w.appLog).Debug("ws sync users event received")
 		var raw map[string]interface{}
 		if err := json.Unmarshal(msg.Data, &raw); err != nil {
-			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
+			nlog.Use(w.appLog).Warn("ws: cannot decode users payload", "error", err)
 			return
 		}
 		rawUsers, hasUsers := raw["users"]
 		if !hasUsers || rawUsers == nil {
-			nlog.Core().Warn("ws: users payload missing users")
+			nlog.Use(w.appLog).Warn("ws: users payload missing users")
 			return
 		}
 		var p syncUsersPayload
 		if err := decodeWeakRaw(raw, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode users payload", "error", err)
+			nlog.Use(w.appLog).Warn("ws: cannot decode users payload", "error", err)
 			return
 		}
 		if p.Users == nil {
@@ -442,18 +443,18 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		event.NodeID = p.NodeID
 
 	case WSEventSyncUserDelta:
-		nlog.Core().Debug("ws sync user delta event received")
+		nlog.Use(w.appLog).Debug("ws sync user delta event received")
 		var p syncUserDeltaPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode user delta payload", "error", err)
+			nlog.Use(w.appLog).Warn("ws: cannot decode user delta payload", "error", err)
 			return
 		}
 		if p.Action == "" {
-			nlog.Core().Warn("ws: user delta payload missing action")
+			nlog.Use(w.appLog).Warn("ws: user delta payload missing action")
 			return
 		}
 		if len(p.Users) == 0 {
-			nlog.Core().Warn("ws: user delta payload has no users")
+			nlog.Use(w.appLog).Warn("ws: user delta payload has no users")
 			return
 		}
 		event.DeltaAction = p.Action
@@ -461,10 +462,10 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		event.NodeID = p.NodeID
 
 	case WSEventSyncDevices:
-		nlog.Core().Debug("ws sync devices event received")
+		nlog.Use(w.appLog).Debug("ws sync devices event received")
 		var p syncDevicesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode devices payload", "error", err)
+			nlog.Use(w.appLog).Warn("ws: cannot decode devices payload", "error", err)
 			return
 		}
 		event.DeviceUsers = p.Users
@@ -479,10 +480,10 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			return
 		}
 	case WSEventSyncNodes:
-		nlog.Core().Info("ws sync nodes event received (machine node list changed)")
+		nlog.Use(w.appLog).Info("ws sync nodes event received (machine node list changed)")
 		var p syncNodesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
-			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
+			nlog.Use(w.appLog).Warn("ws: cannot decode nodes payload", "error", err)
 			return
 		}
 		event.Nodes = p.Nodes
@@ -535,7 +536,7 @@ func (w *WSClient) sendDeviceReport(payload any) {
 	select {
 	case w.sendQueue() <- msg:
 	default:
-		nlog.Core().Warn("ws write channel full, skipping device report")
+		nlog.Use(w.appLog).Warn("ws write channel full, skipping device report")
 	}
 }
 
@@ -544,4 +545,9 @@ func (w *WSClient) sendQueue() chan<- wsMessage {
 		return *ch
 	}
 	return nil
+}
+
+// SetLogger binds application events before the component starts.
+func (w *WSClient) SetLogger(logger *nlog.NodeLog) {
+	w.appLog = logger
 }

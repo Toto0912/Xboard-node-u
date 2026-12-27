@@ -19,15 +19,15 @@ import (
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
 
-func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
+func (owner configBuilder) buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	custom, err := kernel.LoadCustomConfigFor(kcfg.CustomConfig, owner.logger)
 	if err != nil {
-		nlog.Core().Error("failed to load custom xray config", "error", err)
+		nlog.Use(owner.logger).Error("failed to load custom xray config", "error", err)
 	}
-	return buildWithCustom(kcfg, nc, users, tc, custom)
+	return owner.buildWithCustom(kcfg, nc, users, tc, custom)
 }
 
-func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
+func (owner configBuilder) buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -79,11 +79,11 @@ func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 		"outbounds": outbounds,
 	}
 
-	inbound := buildInbound(nc, users, tc)
+	inbound := owner.buildInbound(nc, users, tc)
 	if inbound != nil {
 		cfg["inbounds"] = []M{inbound}
 	} else {
-		nlog.Core().Warn("xray: unsupported protocol, no inbound configured — node will not accept connections",
+		nlog.Use(owner.logger).Warn("xray: unsupported protocol, no inbound configured — node will not accept connections",
 			"protocol", nc.Protocol,
 			"supported", "vmess, vless, trojan, shadowsocks, hysteria, socks, http")
 	}
@@ -199,7 +199,7 @@ func xrayLogLevel(singboxLevel string) string {
 	}
 }
 
-func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	listenAddr := "::"
 	if nc.ListenIP != "" {
 		listenAddr = nc.ListenIP
@@ -218,19 +218,19 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 
 	switch nc.Protocol {
 	case "vmess":
-		return buildVMess(base, nc, users, tc)
+		return owner.buildVMess(base, nc, users, tc)
 	case "vless":
-		return buildVLESS(base, nc, users, tc)
+		return owner.buildVLESS(base, nc, users, tc)
 	case "trojan":
-		return buildTrojan(base, nc, users, tc)
+		return owner.buildTrojan(base, nc, users, tc)
 	case "shadowsocks":
 		return buildShadowsocks(base, nc, users)
 	case "socks":
 		return buildSocks(base, users)
 	case "http":
-		return buildHTTP(base, nc, users, tc)
+		return owner.buildHTTP(base, nc, users, tc)
 	case "hysteria":
-		return buildHysteria(base, nc, users, tc)
+		return owner.buildHysteria(base, nc, users, tc)
 	default:
 		return nil
 	}
@@ -242,7 +242,7 @@ func userEmail(userID int) string {
 	return fmt.Sprintf("user@%d", userID)
 }
 
-func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	clients := make([]M, 0, len(users))
 	for _, u := range users {
 		clients = append(clients, M{
@@ -253,11 +253,11 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	}
 	base["settings"] = M{"clients": clients}
 
-	applyStreamSettings(base, nc, tc)
+	owner.applyStreamSettings(base, nc, tc)
 	return base
 }
 
-func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	clients := make([]M, 0, len(users))
 	for _, u := range users {
 		client := M{
@@ -278,12 +278,12 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 		"decryption": decryption,
 	}
 
-	applyStreamSettings(base, nc, tc)
+	owner.applyStreamSettings(base, nc, tc)
 	applyXrayFallbacks(base, nc)
 	return base
 }
 
-func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	clients := make([]M, len(users))
 	for i := range users {
 		u := &users[i]
@@ -294,7 +294,7 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	}
 	base["settings"] = M{"clients": clients}
 
-	applyStreamSettings(base, nc, tc)
+	owner.applyStreamSettings(base, nc, tc)
 
 	// Trojan requires TLS or Reality to be enabled.
 	// If the panel didn't explicitly set TLS=1 or TLS=2, but we have certs,
@@ -304,7 +304,7 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 		effective := *nc
 		effective.TLS = 1
 		nc = &effective
-		applyStreamSettings(base, nc, tc)
+		owner.applyStreamSettings(base, nc, tc)
 	}
 
 	applyXrayFallbacks(base, nc)
@@ -408,7 +408,7 @@ func buildSocks(base M, users []model.UserSpec) M {
 	return base
 }
 
-func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base["protocol"] = "http"
 	accounts := make([]M, 0, len(users))
 	for _, u := range users {
@@ -423,15 +423,15 @@ func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 	}
 
 	if nc.TLS == 1 {
-		applyStreamSettings(base, nc, tc)
+		owner.applyStreamSettings(base, nc, tc)
 	}
 	return base
 }
 
 // buildHysteria creates a Hysteria v2 inbound for xray-core.
-func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	if nc.Version != 2 {
-		nlog.Core().Warn("xray: only supports hysteria v2, skipping v1 inbound")
+		nlog.Use(owner.logger).Warn("xray: only supports hysteria v2, skipping v1 inbound")
 		return nil
 	}
 
@@ -507,7 +507,7 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 			"alpn":         []string{"h3"},
 		}
 	} else {
-		nlog.Core().Warn("hysteria requires TLS certificate files; configure cert_mode (self, file, http, dns, or content)")
+		nlog.Use(owner.logger).Warn("hysteria requires TLS certificate files; configure cert_mode (self, file, http, dns, or content)")
 	}
 
 	if nc.GetProxyProtocol() {
@@ -518,7 +518,7 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 	return base
 }
 
-func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
+func (owner configBuilder) applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 	ss, _ := base["streamSettings"].(M)
 	if ss == nil {
 		ss = M{}
@@ -638,7 +638,7 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 				tlsSettings["serverName"] = sn
 			}
 			// ECH server-side: extract key from tls_settings.ech
-			if echKeys := extractECHServerKeys(nc.TLSSettings); echKeys != "" {
+			if echKeys := owner.extractECHServerKeys(nc.TLSSettings); echKeys != "" {
 				tlsSettings["echServerKeys"] = echKeys
 			}
 		}
@@ -892,7 +892,7 @@ func withoutEmptyArrays(m map[string]any) map[string]any {
 
 // extractECHServerKeys extracts the ECH private key from tls_settings.ech
 // and converts it from PEM to base64 for xray-core's echServerKeys field.
-func extractECHServerKeys(tlsSettings map[string]interface{}) string {
+func (owner configBuilder) extractECHServerKeys(tlsSettings map[string]interface{}) string {
 	echRaw, ok := tlsSettings["ech"]
 	if !ok {
 		return ""
@@ -913,21 +913,21 @@ func extractECHServerKeys(tlsSettings map[string]interface{}) string {
 	} else if keyPath, _ := echMap["key_path"].(string); keyPath != "" {
 		data, err := os.ReadFile(keyPath)
 		if err != nil {
-			nlog.Core().Warn("ECH enabled but key_path read failed", "error", err)
+			nlog.Use(owner.logger).Warn("ECH enabled but key_path read failed", "error", err)
 			return ""
 		}
 		pemData = data
 	} else {
-		nlog.Core().Warn("ECH enabled but no key or key_path provided")
+		nlog.Use(owner.logger).Warn("ECH enabled but no key or key_path provided")
 		return ""
 	}
 
-	return echPEMToBase64(pemData)
+	return owner.echPEMToBase64(pemData)
 }
 
 // echPEMToBase64 parses an "ECH KEYS" PEM block and returns base64 of the raw bytes.
 // If the input is not valid PEM or has the wrong type, it returns empty string.
-func echPEMToBase64(data []byte) string {
+func (owner configBuilder) echPEMToBase64(data []byte) string {
 	trimmed := strings.TrimSpace(string(data))
 	if !strings.Contains(trimmed, "-----") {
 		// Assume already raw base64
@@ -935,12 +935,34 @@ func echPEMToBase64(data []byte) string {
 	}
 	block, _ := pem.Decode(data)
 	if block == nil {
-		nlog.Core().Warn("ECH key: invalid PEM data")
+		nlog.Use(owner.logger).Warn("ECH key: invalid PEM data")
 		return ""
 	}
 	if block.Type != "ECH KEYS" {
-		nlog.Core().Warn("ECH key: unexpected PEM type", "expected", "ECH KEYS", "got", block.Type)
+		nlog.Use(owner.logger).Warn("ECH key: unexpected PEM type", "expected", "ECH KEYS", "got", block.Type)
 		return ""
 	}
 	return base64.StdEncoding.EncodeToString(block.Bytes)
+}
+
+// Configuration construction also emits warnings before a listener exists.
+// Preflight utilities without an owning service retain the process logger.
+type configBuilder struct{ logger *nlog.NodeLog }
+
+func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	return (configBuilder{}).buildConfig(kcfg, nc, users, tc)
+}
+
+func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	return (configBuilder{}).buildInbound(nc, users, tc)
+}
+
+func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
+	return (configBuilder{}).buildWithCustom(kcfg, nc, users, tc, custom)
+}
+
+func echPEMToBase64(data []byte) string { return (configBuilder{}).echPEMToBase64(data) }
+
+func extractECHServerKeys(tlsSettings map[string]interface{}) string {
+	return (configBuilder{}).extractECHServerKeys(tlsSettings)
 }

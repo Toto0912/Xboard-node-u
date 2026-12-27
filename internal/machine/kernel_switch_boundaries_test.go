@@ -34,7 +34,7 @@ type switchBoundaryNode struct {
 	respond   atomic.Value // http.HandlerFunc for GET /config
 }
 
-func newSwitchBoundaryNode(t *testing.T, localOutbound bool, pullSeconds int) *switchBoundaryNode {
+func newSwitchBoundaryNode(t *testing.T, localOutbound bool, pullSeconds int, attach ...func(*Orchestrator)) *switchBoundaryNode {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -77,6 +77,9 @@ func newSwitchBoundaryNode(t *testing.T, localOutbound bool, pullSeconds int) *s
 		Kernel: k, Node: config.NodeConfig{TrackInterval: 60, PullInterval: pullSeconds, DeviceReportInterval: 60},
 		WS: config.WSConfig{DiscoveryInterval: 3600},
 	})
+	for _, hook := range attach {
+		hook(f.Orchestrator)
+	}
 	var cancel context.CancelFunc
 	f.ctx, cancel = context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); f.stopChildren() })

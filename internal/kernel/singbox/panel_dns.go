@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 
 	"github.com/cedar2025/xboard-node/internal/kernel"
@@ -126,6 +127,17 @@ func resolverAddress(value string) (netip.AddrPort, error) {
 }
 
 func (s *SingBox) effectiveOptions(ctx context.Context, n *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) (option.Options, error) {
+	return s.mergedOptions(ctx, n, users, tls, false)
+}
+
+// ValidateWaiting parses the same local + panel rules as Start, without
+// fabricating credentials or requiring a user-dependent inbound.
+func (s *SingBox) ValidateWaiting(n *model.NodeSpec) error {
+	_, err := s.mergedOptions(include.Context(context.Background()), n, nil, kernel.TLSCert{}, true)
+	return err
+}
+
+func (s *SingBox) mergedOptions(ctx context.Context, n *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, waiting bool) (option.Options, error) {
 	for _, r := range n.Routes {
 		if r.Action != "resolve" {
 			continue
@@ -149,9 +161,18 @@ func (s *SingBox) effectiveOptions(ctx context.Context, n *model.NodeSpec, users
 			}
 		}
 	}
-	custom, err := kernel.LoadCustomConfig(s.cfg.CustomConfig)
+	custom, err := kernel.LoadCustomConfigFor(s.cfg.CustomConfig, s.appLog)
 	if err != nil {
 		return option.Options{}, err
 	}
-	return parseOptions(ctx, buildWithCustom(s.cfg, n, users, tls, custom))
+	cfg := s.cfg
+	cfg.LogLevel, err = kernel.ResolveLogLevel(s.Name(), cfg.LogLevel, n.KernelLogLevel)
+	if err != nil {
+		return option.Options{}, err
+	}
+	built := (configBuilder{s.appLog}).buildWithCustom(cfg, n, users, tls, custom)
+	if waiting {
+		delete(built, "inbounds")
+	}
+	return parseOptions(ctx, built)
 }

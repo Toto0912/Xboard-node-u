@@ -53,7 +53,7 @@ index 7df508d..ef14615 100644
  }
  
 diff --git a/adapter/inbound.go b/adapter/inbound.go
-index e611ed5..3097a92 100644
+index b6af115..df81662 100644
 --- a/adapter/inbound.go
 +++ b/adapter/inbound.go
 @@ -22,6 +22,16 @@ type Inbound interface {
@@ -74,7 +74,7 @@ index e611ed5..3097a92 100644
  	Inbound
  	ConnectionHandler
 diff --git a/box.go b/box.go
-index 7d77557..c060ea5 100644
+index 91cfa7d..09b0f8e 100644
 --- a/box.go
 +++ b/box.go
 @@ -254,6 +254,7 @@ func New(options Options) (*Box, error) {
@@ -148,19 +148,19 @@ index d42e5d9..a013a37 100644
  		return "AnyTLS"
  	case TypeOpenConnect:
 diff --git a/constant/version.go b/constant/version.go
-index 5a816a7..c70e65f 100644
+index 5a816a7..a70c254 100644
 --- a/constant/version.go
 +++ b/constant/version.go
 @@ -1,3 +1,3 @@
  package constant
  
 -var Version = "unknown"
-+var Version = "1.14.9-xboard.1"
++var Version = "1.14.11-xboard.1"
 diff --git a/dns/router.go b/dns/router.go
-index 9834ad6..0b17bcc 100644
+index 94855fd..4eeec3b 100644
 --- a/dns/router.go
 +++ b/dns/router.go
-@@ -52,6 +52,7 @@ type Router struct {
+@@ -49,6 +49,7 @@ type Router struct {
  	platformInterface     adapter.PlatformInterface
  	legacyDNSMode         bool
  	rulesAccess           sync.RWMutex
@@ -168,7 +168,7 @@ index 9834ad6..0b17bcc 100644
  	started               bool
  	closing               bool
  }
-@@ -59,6 +60,7 @@ type Router struct {
+@@ -56,6 +57,7 @@ type Router struct {
  func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOptions) (*Router, error) {
  	router := &Router{
  		ctx:                   ctx,
@@ -176,7 +176,7 @@ index 9834ad6..0b17bcc 100644
  		logger:                logFactory.NewLogger("dns"),
  		transport:             service.FromContext[adapter.DNSTransportManager](ctx),
  		outbound:              service.FromContext[adapter.OutboundManager](ctx),
-@@ -129,7 +131,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
+@@ -121,7 +123,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.DNSOp
  
  func (r *Router) Initialize(rules []option.DNSRule) error {
  	r.rawRules = append(r.rawRules[:0], rules...)
@@ -185,7 +185,7 @@ index 9834ad6..0b17bcc 100644
  	if err != nil {
  		return err
  	}
-@@ -145,8 +147,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -137,8 +139,10 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  			r.rulesAccess.Lock()
  			r.closing = true
  			runtimeRules := r.rules
@@ -196,7 +196,7 @@ index 9834ad6..0b17bcc 100644
  			closeRules(runtimeRules)
  			return nil
  		})
-@@ -155,7 +159,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -147,7 +151,7 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  		monitor.Finish()
  
  		monitor.Start("initialize DNS rules")
@@ -205,7 +205,7 @@ index 9834ad6..0b17bcc 100644
  		monitor.Finish()
  		if err != nil {
  			return err
-@@ -180,14 +184,14 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -172,14 +176,14 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  	return nil
  }
  
@@ -222,7 +222,7 @@ index 9834ad6..0b17bcc 100644
  	legacyDNSMode, modeFlags, err := resolveLegacyDNSMode(router, r.rawRules, nil)
  	if err != nil {
  		return nil, false, dnsRuleModeFlags{}, err
-@@ -209,7 +213,7 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
+@@ -201,7 +205,7 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
  	newRules := make([]adapter.DNSRule, 0, len(r.rawRules))
  	for i, ruleOptions := range r.rawRules {
  		var dnsRule adapter.DNSRule
@@ -231,7 +231,7 @@ index 9834ad6..0b17bcc 100644
  		if err != nil {
  			closeRules(newRules)
  			return nil, false, dnsRuleModeFlags{}, E.Cause(err, "parse dns rule[", i, "]")
-@@ -235,6 +239,11 @@ func closeRules(rules []adapter.DNSRule) {
+@@ -227,6 +231,11 @@ func closeRules(rules []adapter.DNSRule) {
  }
  
  func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.RuleSetMetadata) error {
@@ -243,7 +243,7 @@ index 9834ad6..0b17bcc 100644
  	if len(r.rawRules) == 0 {
  		return nil
  	}
-@@ -242,9 +251,6 @@ func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.Rule
+@@ -234,9 +243,6 @@ func (r *Router) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.Rule
  	if router == nil {
  		return E.New("router service not found")
  	}
@@ -253,7 +253,7 @@ index 9834ad6..0b17bcc 100644
  	r.rulesAccess.RLock()
  	started := r.started
  	legacyDNSMode := r.legacyDNSMode
-@@ -1052,6 +1058,7 @@ func (r *Router) lookupWithRulesType(ctx context.Context, rules []adapter.DNSRul
+@@ -1044,6 +1050,7 @@ func (r *Router) lookupWithRulesType(ctx context.Context, rules []adapter.DNSRul
  }
  
  type dnsExchangeContext struct {
@@ -261,7 +261,7 @@ index 9834ad6..0b17bcc 100644
  	ctx           context.Context
  	rules         []adapter.DNSRule
  	legacyDNSMode bool
-@@ -1098,8 +1105,8 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
+@@ -1090,8 +1097,8 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
  		r.rulesAccess.RUnlock()
  		return nil, nil, E.New("dns router closed")
  	}
@@ -272,7 +272,7 @@ index 9834ad6..0b17bcc 100644
  	r.rulesAccess.RUnlock()
  	r.logger.DebugContext(ctx, "exchange ", FormatQuestion(message.Question[0].String()))
  	ctx, metadata := adapter.ExtendContext(ctx)
-@@ -1119,6 +1126,7 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
+@@ -1111,6 +1118,7 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
  	edns0Option := message.IsEdns0()
  	metadata.QueryDNSSEC = edns0Option != nil && edns0Option.Do()
  	return &dnsExchangeContext{
@@ -280,7 +280,7 @@ index 9834ad6..0b17bcc 100644
  		ctx:           ctx,
  		rules:         rules,
  		legacyDNSMode: legacyDNSMode,
-@@ -1271,6 +1279,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
+@@ -1207,6 +1215,7 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
  	if exchangeCtx == nil {
  		return earlyResponse, err
  	}
@@ -288,7 +288,7 @@ index 9834ad6..0b17bcc 100644
  	ctx = exchangeCtx.ctx
  	var (
  		response  *mDNS.Msg
-@@ -1303,6 +1312,11 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
+@@ -1239,6 +1248,11 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
  		callback(earlyResponse, err)
  		return
  	}
@@ -300,7 +300,7 @@ index 9834ad6..0b17bcc 100644
  	ctx = exchangeCtx.ctx
  	if options.Transport != nil {
  		transport := options.Transport
-@@ -1335,14 +1349,49 @@ func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQuery
+@@ -1271,14 +1285,49 @@ func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQuery
  	callback(response, nil)
  }
  
@@ -352,7 +352,7 @@ index 9834ad6..0b17bcc 100644
  	r.rulesAccess.RUnlock()
  	var (
  		responseAddrs []netip.Addr
-@@ -1869,3 +1918,28 @@ func dnsRuleRace(rule option.DNSRule) bool {
+@@ -1794,3 +1843,28 @@ func dnsRuleRace(rule option.DNSRule) bool {
  		return false
  	}
  }
@@ -382,7 +382,7 @@ index 9834ad6..0b17bcc 100644
 +	return func() { readers.Wait(); closeRules(old) }, nil
 +}
 diff --git a/experimental/cachefile/cache.go b/experimental/cachefile/cache.go
-index 6a41b78..1439ee7 100644
+index 15c29e2..b13d15f 100644
 --- a/experimental/cachefile/cache.go
 +++ b/experimental/cachefile/cache.go
 @@ -1,6 +1,7 @@
@@ -393,7 +393,7 @@ index 6a41b78..1439ee7 100644
  	"context"
  	"errors"
  	"net/netip"
-@@ -468,15 +469,40 @@ func (c *CacheFile) LoadRuleSet(tag string) *adapter.SavedBinary {
+@@ -467,15 +468,40 @@ func (c *CacheFile) LoadRuleSet(tag string) *adapter.SavedBinary {
  }
  
  func (c *CacheFile) SaveRuleSet(tag string, set *adapter.SavedBinary) error {
@@ -549,10 +549,10 @@ index 0000000..d4f5af2
 +	}
 +}
 diff --git a/go.mod b/go.mod
-index 76855d8..c30dc74 100644
+index 6caaa93..bff3fe1 100644
 --- a/go.mod
 +++ b/go.mod
-@@ -102,6 +102,7 @@ require (
+@@ -99,6 +99,7 @@ require (
  	github.com/dgryski/go-camellia v0.0.0-20191119043421-69a8a13fb23d // indirect
  	github.com/dgryski/go-metro v0.0.0-20180109044635-280f6062b5bc // indirect
  	github.com/ebitengine/purego v0.11.3 // indirect
@@ -561,7 +561,7 @@ index 76855d8..c30dc74 100644
  	github.com/fsnotify/fsnotify v1.10.1 // indirect
  	github.com/fxamacker/cbor/v2 v2.9.0 // indirect
 diff --git a/include/registry.go b/include/registry.go
-index 9bb9220..4d6172a 100644
+index 566af09..b84dda3 100644
 --- a/include/registry.go
 +++ b/include/registry.go
 @@ -25,6 +25,7 @@ import (
@@ -588,6 +588,611 @@ index 9bb9220..4d6172a 100644
  
  	registerQUICOutbounds(registry)
  	registerStubForRemovedOutbounds(registry)
+diff --git a/log/node_benchmark_test.go b/log/node_benchmark_test.go
+new file mode 100644
+index 0000000..3c70bc0
+--- /dev/null
++++ b/log/node_benchmark_test.go
+@@ -0,0 +1,67 @@
++package log
++
++import (
++	"context"
++	"io"
++	"os"
++	"sync/atomic"
++	"testing"
++)
++
++// The baseline overlay omits only WithReceiver, which v2.5.0 does not have.
++// All four groups use identical console, Stringer, queue and logger calls.
++type benchCounters struct {
++	strings, callbacks, queued atomic.Uint64
++	q                          chan Level
++}
++
++func (c *benchCounters) Enabled() bool                  { return true }
++func (c *benchCounters) String() string                 { c.strings.Add(1); return "connection refused" }
++func (c *benchCounters) WriteMessage(_ Level, _ string) { c.callbacks.Add(1) }
++func (c *benchCounters) TryLog(l Level, _, _ string) {
++	c.callbacks.Add(1)
++	select {
++	case c.q <- l:
++		c.queued.Add(1)
++		<-c.q
++	default:
++	}
++}
++func BenchmarkNodeLog(b *testing.B) {
++	mode := os.Getenv("NODE_BENCH")
++	for _, l := range []Level{LevelInfo, LevelWarn} {
++		b.Run(FormatLevel(l), func(b *testing.B) {
++			c := &benchCounters{q: make(chan Level, 1)}
++			ctx := context.Background()
++			var legacy PlatformWriter
++			if mode == "B" {
++				legacy = c
++			}
++			if mode == "D" {
++				ctx = WithReceiver(ctx, c)
++			}
++			f := NewDefaultFactory(ctx, Formatter{DisableColors: true}, struct{ io.Writer }{io.Discard}, "", legacy, false)
++			f.SetLevel(LevelWarn)
++			if err := f.Start(); err != nil {
++				b.Fatal(err)
++			}
++			defer f.Close()
++			logger := f.NewLogger("inbound/vless")
++			b.ReportAllocs()
++			b.ResetTimer()
++			if l == LevelInfo {
++				for i := 0; i < b.N; i++ {
++					logger.Info(c)
++				}
++			} else {
++				for i := 0; i < b.N; i++ {
++					logger.Warn(c)
++				}
++			}
++			b.StopTimer()
++			b.ReportMetric(float64(c.strings.Load()), "formatted")
++			b.ReportMetric(float64(c.callbacks.Load()), "callbacks")
++			b.ReportMetric(float64(c.queued.Load()), "queued")
++		})
++	}
++}
+diff --git a/log/node_level_test.go b/log/node_level_test.go
+new file mode 100644
+index 0000000..52c20c6
+--- /dev/null
++++ b/log/node_level_test.go
+@@ -0,0 +1,131 @@
++package log
++
++import (
++	"bytes"
++	"context"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++type switchingText func() string
++
++func (f switchingText) String() string { return f() }
++
++func TestNodeLogSnapshot(t *testing.T) {
++	for _, pending := range []bool{false, true} {
++		mode := "live"
++		if pending {
++			mode = "pending"
++		}
++		t.Run("F1-03/"+mode, func(t *testing.T) {
++			var out bytes.Buffer
++			f := NewDefaultFactory(context.Background(), Formatter{DisableColors: true}, &out, "", nil, false)
++			defer f.Close()
++			start := func() {
++				if err := f.Start(); err != nil {
++					t.Fatal(err)
++				}
++			}
++			f.SetLevel(LevelInfo)
++			if !pending {
++				start()
++			}
++			l := f.Logger()
++			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
++			calls := 0
++			go func() {
++				defer close(done)
++				l.Info(switchingText(func() string { calls++; close(entered); <-release; return "old-info" }))
++			}()
++			select {
++			case <-entered:
++			case <-time.After(2 * time.Second):
++				t.Fatal("info not admitted")
++			}
++			changed := make(chan struct{})
++			go func() { f.SetLevel(LevelWarn); close(changed) }()
++			select {
++			case <-changed:
++			case <-time.After(2 * time.Second):
++				close(release)
++				t.Fatal("level change held up by Stringer")
++			}
++			close(release)
++			<-done
++			filtered := switchingText(func() string { calls++; return "new-info" })
++			l.Info(filtered)
++			l.WarnContext(ContextWithOverrideLevel(context.Background(), LevelInfo), filtered)
++			l.Warn("new-warn")
++			if pending {
++				if out.Len() != 0 {
++					t.Fatal("wrote before Start")
++				}
++				start()
++			}
++			got := out.String()
++			t.Logf("threshold=info->warn pending=%v formatted=%d output=%q", pending, calls, got)
++			if calls != 1 || strings.Count(got, "old-info") != 1 || strings.Contains(got, "new-info") || strings.Count(got, "new-warn") != 1 {
++				t.Fatal("decision changed during formatting or flush")
++			}
++		})
++	}
++	t.Run("F1-11/concurrent", func(t *testing.T) {
++		f := NewDefaultFactory(context.Background(), Formatter{}, &lockedBuffer{}, "", nil, false)
++		if err := f.Start(); err != nil {
++			t.Fatal(err)
++		}
++		defer f.Close()
++		var wg sync.WaitGroup
++		for i := 0; i < 4; i++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				l := f.Logger()
++				for j := 0; j < 100; j++ {
++					f.SetLevel(LevelInfo)
++					l.Info("info")
++					f.SetLevel(LevelWarn)
++					_ = f.Level()
++					l.Warn("warn")
++				}
++			}()
++		}
++		wg.Wait()
++	})
++}
++
++type lockedBuffer struct {
++	sync.Mutex
++	bytes.Buffer
++}
++
++func (b *lockedBuffer) Write(p []byte) (int, error) {
++	b.Lock()
++	defer b.Unlock()
++	return b.Buffer.Write(p)
++}
++
++type platformLines []string
++
++func (l *platformLines) WriteMessage(_ Level, msg string) { *l = append(*l, msg) }
++func TestNodeLogConsumers(t *testing.T) {
++	t.Run("F1-03/consumer-snapshot", func(t *testing.T) {
++		var console bytes.Buffer
++		var first, second platformLines
++		f := NewDefaultFactory(context.Background(), Formatter{}, &console, "", &first, false)
++		defer f.Close()
++		f.SetLevel(LevelWarn)
++		l := f.Logger()
++		l.Info(switchingText(func() string { f.SetLevel(LevelInfo); f.AttachPlatformWriter(&second); return "platform-only" }))
++		if err := f.Start(); err != nil {
++			t.Fatal(err)
++		}
++		l.Info("both")
++		if len(first) != 2 || len(second) != 1 || strings.Contains(console.String(), "platform-only") || strings.Contains(second[0], "platform-only") || !strings.Contains(console.String(), "both") {
++			t.Fatal("changed consumer or console decision", first, second, console.String())
++		}
++		t.Logf("console=%q platform1=%q platform2=%q", console.String(), first, second)
++	})
++}
+diff --git a/log/node_receiver_test.go b/log/node_receiver_test.go
+new file mode 100644
+index 0000000..293b867
+--- /dev/null
++++ b/log/node_receiver_test.go
+@@ -0,0 +1,207 @@
++package log
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type receiverCount struct {
++	enabled, formatted, callbacks, queued atomic.Int64
++	entries                               chan Level
++}
++
++func (c *receiverCount) Enabled() bool                  { c.enabled.Add(1); return true }
++func (c *receiverCount) String() string                 { c.formatted.Add(1); return "fixture-message" }
++func (c *receiverCount) WriteMessage(_ Level, _ string) { c.callbacks.Add(1) }
++func (c *receiverCount) TryLog(l Level, _, _ string) {
++	c.callbacks.Add(1)
++	select {
++	case c.entries <- l:
++		c.queued.Add(1)
++	default:
++	}
++}
++func TestNodeLogReceiver(t *testing.T) {
++	for _, mode := range []string{"off", "receiver", "legacy"} {
++		t.Run("F2-06/"+mode, func(t *testing.T) {
++			ctx := context.Background()
++			var w PlatformWriter
++			p := &receiverCount{entries: make(chan Level, 1)}
++			if mode == "legacy" {
++				w = p
++			}
++			if mode == "receiver" {
++				ctx = WithReceiver(ctx, p)
++			}
++			var output bytes.Buffer
++			f := NewDefaultFactory(ctx, Formatter{}, &output, "", w, false)
++			f.SetLevel(LevelWarn)
++			if err := f.Start(); err != nil {
++				t.Fatal(err)
++			}
++			defer f.Close()
++			l := f.Logger()
++			for i := 0; i < 100000; i++ {
++				l.Info(p)
++			}
++			expected := int64(0)
++			if mode == "legacy" {
++				expected = 100000
++			}
++			t.Logf("INFO format=%d enabled=%d callbacks=%d queued=%d", p.formatted.Load(), p.enabled.Load(), p.callbacks.Load(), p.queued.Load())
++			if p.formatted.Load() != expected || p.enabled.Load() != 0 || p.callbacks.Load() != expected || p.queued.Load() != 0 || output.Len() != 0 {
++				t.Fatal("filtered path")
++			}
++			l.Warn(p)
++			if p.formatted.Load() != expected+1 || strings.Count(output.String(), "fixture-message") != 1 || (p.queued.Load() == 1) != (mode == "receiver") {
++				t.Fatal("WARN")
++			}
++			t.Logf("WARN output=%q callbacks=%d queued=%d", output.String(), p.callbacks.Load()-expected, p.queued.Load())
++		})
++	}
++	t.Run("F2-07/consumers", func(t *testing.T) {
++		for _, pending := range []bool{false, true} {
++			for _, threshold := range []Level{LevelInfo, LevelWarn} {
++				var console bytes.Buffer
++				var platform platformLines
++				p := &receiverCount{entries: make(chan Level, 8)}
++				ctx := WithReceiver(context.Background(), p)
++				f := NewDefaultFactory(ctx, Formatter{DisableColors: true}, &console, "", &platform, !pending)
++				f.SetLevel(threshold)
++				start := func() {
++					if err := f.Start(); err != nil {
++						t.Fatal(err)
++					}
++				}
++				var recv func() Entry
++				if !pending {
++					start()
++					sub, done, err := f.Subscribe()
++					if err != nil {
++						t.Fatal(err)
++					}
++					recv = func() Entry {
++						select {
++						case e := <-sub:
++							return e
++						case <-done:
++							t.Fatal("closed")
++						case <-time.After(time.Second):
++							t.Fatal("observer timeout")
++						}
++						return Entry{}
++					}
++				}
++				l := f.NewLogger("inbound/vless[private]")
++				l.InfoContext(ContextWithOverrideLevel(ctx, LevelWarn), "alpha")
++				l.WarnContext(ContextWithOverrideLevel(ctx, LevelInfo), "beta")
++				l.Warn("gamma")
++				if pending {
++					if p.queued.Load() != 0 || console.Len() != 0 || len(platform) != 0 {
++						t.Fatal("early output")
++					}
++					f.SetLevel(LevelError)
++					start()
++				}
++				for i, want := range []Level{LevelInfo, LevelInfo, LevelWarn} {
++					word := []string{"alpha", "beta", "gamma"}[i]
++					admitted := want <= threshold
++					if len(platform) != 3 || !strings.Contains(platform[i], word) || strings.Contains(console.String(), word) != admitted {
++						t.Fatal(platform, console.String())
++					}
++					if recv != nil {
++						e := recv()
++						if e.Level != want || !strings.Contains(e.Message, word) {
++							t.Fatal(e)
++						}
++						t.Logf("observer=%+v", e)
++					}
++					if admitted {
++						select {
++						case got := <-p.entries:
++							if got != want {
++								t.Fatal(got, want)
++							}
++						default:
++							t.Fatal("missing", word)
++						}
++					}
++				}
++				if len(p.entries) != 0 {
++					t.Fatal("duplicate")
++				}
++				t.Logf("pending=%v threshold=%s effective=info,info,warn console=%q platform=%q copies=%d", pending, FormatLevel(threshold), console.String(), platform, p.queued.Load())
++				_ = f.Close()
++			}
++		}
++	})
++	t.Run("F2-07/receiver-only", func(t *testing.T) {
++		p := &receiverCount{entries: make(chan Level, 4)}
++		f := NewDefaultFactory(WithReceiver(context.Background(), p), Formatter{}, io.Discard, "", nil, false)
++		f.SetLevel(LevelTrace)
++		if err := f.Start(); err != nil {
++			t.Fatal(err)
++		}
++		f.Logger().Trace(p)
++		f.Logger().Info(switchingText(func() string { f.SetLevel(LevelError); return "unchanged" }))
++		f.Logger().Info(p)
++		_ = f.Close()
++		f.Logger().Error(p)
++		if p.formatted.Load() != 0 || len(p.entries) != 1 || <-p.entries != LevelInfo {
++			t.Fatal("extra receiver")
++		}
++	})
++}
++
++type fullReceiver struct{}
++
++func (fullReceiver) Enabled() bool { return true }
++func (fullReceiver) TryLog(l Level, _, _ string) {
++	fmt.Fprintln(os.Stderr, "copy-attempt", FormatLevel(l))
++}
++func TestNodeLogTermination(t *testing.T) {
++	if arg := os.Getenv("NODE_TEST_EXIT"); arg != "" {
++		ctx := context.Background()
++		if strings.HasSuffix(arg, "+") {
++			ctx = WithReceiver(ctx, fullReceiver{})
++		}
++		f := NewDefaultFactory(ctx, Formatter{DisableColors: true}, os.Stderr, "", nil, false)
++		if err := f.Start(); err != nil {
++			t.Fatal(err)
++		}
++		if strings.HasPrefix(arg, "fatal") {
++			f.Logger().Fatal("original-fatal")
++		} else {
++			f.Logger().Panic("original-panic")
++		}
++		t.Fatal("returned")
++	}
++	for _, mode := range []string{"panic", "fatal"} {
++		t.Run("F2-08/"+mode, func(t *testing.T) {
++			for _, suffix := range []string{"-", "+"} {
++				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
++				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNodeLogTermination$")
++				cmd.Env = append(os.Environ(), "NODE_TEST_EXIT="+mode+suffix)
++				body, err := cmd.CombinedOutput()
++				cancel()
++				text := string(body)
++				want := 1
++				if mode == "panic" {
++					want = 2
++				}
++				t.Logf("receiver=%s exit=%d first=%q", suffix, cmd.ProcessState.ExitCode(), text[:min(len(text), 250)])
++				if err == nil || cmd.ProcessState.ExitCode() != want || !strings.Contains(text, "original-"+mode) || (strings.Count(text, "copy-attempt "+mode) == 1) != (suffix == "+") {
++					t.Fatal(text)
++				}
++			}
++		})
++	}
++}
+diff --git a/log/observable.go b/log/observable.go
+index ab50e56..8d44373 100644
+--- a/log/observable.go
++++ b/log/observable.go
+@@ -23,10 +23,12 @@ type defaultFactory struct {
+ 	writer            io.Writer
+ 	file              *os.File
+ 	filePath          string
++	receiver          Receiver
++	closed            atomic.Bool
+ 	platformWriters   atomic.Pointer[[]PlatformWriter]
+ 	needConsole       bool
+ 	needObservable    bool
+-	level             Level
++	level             atomic.Uint32
+ 	subscriber        *observable.Subscriber[Entry]
+ 	observer          *observable.Observer[Entry]
+ 	startAccess       sync.Mutex
+@@ -40,6 +42,9 @@ type pendingEntry struct {
+ 	tag       string
+ 	message   string
+ 	timestamp time.Time
++	console   bool
++	platform  []PlatformWriter
++	receiver  Receiver
+ }
+ 
+ func NewDefaultFactory(
+@@ -61,9 +66,12 @@ func NewDefaultFactory(
+ 		filePath:       filePath,
+ 		needConsole:    writer != io.Discard || filePath != "",
+ 		needObservable: needObservable,
+-		level:          LevelTrace,
+ 		subscriber:     observable.NewSubscriber[Entry](128),
+ 	}
++	if ctx != nil {
++		factory.receiver, _ = ctx.Value(receiverKey{}).(Receiver)
++	}
++	factory.SetLevel(LevelTrace)
+ 	if platformWriter != nil {
+ 		factory.platformWriters.Store(&[]PlatformWriter{platformWriter})
+ 	}
+@@ -83,7 +91,6 @@ func (f *defaultFactory) Start() error {
+ 			f.writer = logFile
+ 			f.file = logFile
+ 		}
+-		f.needConsole = f.writer != io.Discard
+ 	}
+ 	if f.needObservable {
+ 		f.observer = observable.NewObserver[Entry](f.subscriber, 64)
+@@ -94,12 +101,13 @@ func (f *defaultFactory) Start() error {
+ 	f.started.Store(true)
+ 	f.startAccess.Unlock()
+ 	for _, entry := range pendingEntries {
+-		f.output(entry.ctx, entry.level, entry.tag, entry.message, entry.timestamp)
++		f.output(entry)
+ 	}
+ 	return err
+ }
+ 
+ func (f *defaultFactory) Close() error {
++	f.closed.Store(true)
+ 	f.startAccess.Lock()
+ 	f.pendingEntries = nil
+ 	f.startAccess.Unlock()
+@@ -110,8 +118,17 @@ func (f *defaultFactory) Close() error {
+ }
+ 
+ func (f *defaultFactory) AttachPlatformWriter(writer PlatformWriter) {
+-	writers := append(f.loadPlatformWriters(), writer)
+-	f.platformWriters.Store(&writers)
++	for {
++		before := f.platformWriters.Load()
++		var writers []PlatformWriter
++		if before != nil {
++			writers = append(writers, (*before)...)
++		}
++		writers = append(writers, writer)
++		if f.platformWriters.CompareAndSwap(before, &writers) {
++			return
++		}
++	}
+ }
+ 
+ func (f *defaultFactory) loadPlatformWriters() []PlatformWriter {
+@@ -123,11 +140,11 @@ func (f *defaultFactory) loadPlatformWriters() []PlatformWriter {
+ }
+ 
+ func (f *defaultFactory) Level() Level {
+-	return f.level
++	return Level(f.level.Load())
+ }
+ 
+ func (f *defaultFactory) SetLevel(level Level) {
+-	f.level = level
++	f.level.Store(uint32(level))
+ }
+ 
+ func (f *defaultFactory) Logger() ContextLogger {
+@@ -146,8 +163,12 @@ func (f *defaultFactory) UnSubscribe(sub observable.Subscription[Entry]) {
+ 	f.observer.UnSubscribe(sub)
+ }
+ 
+-func (f *defaultFactory) output(ctx context.Context, level Level, tag string, message string, timestamp time.Time) {
+-	if level <= f.level && (f.needConsole || level == LevelPanic || level == LevelFatal) {
++func (f *defaultFactory) output(entry pendingEntry) {
++	ctx, level, tag, message, timestamp := entry.ctx, entry.level, entry.tag, entry.message, entry.timestamp
++	if entry.receiver != nil {
++		entry.receiver.TryLog(level, tag, message)
++	}
++	if entry.console {
+ 		formatted := f.formatter.Format(ctx, level, tag, message, timestamp)
+ 		if level == LevelPanic {
+ 			panic(formatted)
+@@ -160,7 +181,7 @@ func (f *defaultFactory) output(ctx context.Context, level Level, tag string, me
+ 	if f.needObservable {
+ 		f.subscriber.Emit(Entry{level, f.formatter.FormatSimple(ctx, tag, message)})
+ 	}
+-	platformWriters := f.loadPlatformWriters()
++	platformWriters := entry.platform
+ 	if len(platformWriters) > 0 {
+ 		platformMessage := f.platformFormatter.Format(ctx, level, tag, message, timestamp)
+ 		for _, platformWriter := range platformWriters {
+@@ -178,22 +199,30 @@ type observableLogger struct {
+ 
+ func (l *observableLogger) Log(ctx context.Context, level Level, args []any) {
+ 	level = OverrideLevelFromContext(level, ctx)
+-	platformWriters := l.loadPlatformWriters()
+-	if level > l.level && len(platformWriters) == 0 && !l.needObservable {
++	// A Stringer can itself change the threshold or attach a new writer.
++	// Carry this decision through formatting and the pre-Start buffer.
++	platform := l.loadPlatformWriters()
++	allowed := level <= l.Level()
++	console := allowed && (l.needConsole || level == LevelPanic || level == LevelFatal)
++	var receiver Receiver
++	if allowed && level != LevelTrace && l.receiver != nil && !l.closed.Load() && l.receiver.Enabled() {
++		receiver = l.receiver
++	}
++	if !console && receiver == nil && len(platform) == 0 && !l.needObservable {
+ 		return
+ 	}
+-	nowTime := time.Now()
+-	message := F.ToString(args...)
++	entry := pendingEntry{ctx: ctx, level: level, tag: l.tag, timestamp: time.Now(), console: console, platform: platform, receiver: receiver}
++	entry.message = F.ToString(args...)
+ 	if !l.started.Load() && level != LevelFatal && level != LevelPanic {
+ 		l.startAccess.Lock()
+ 		if !l.started.Load() {
+-			l.pendingEntries = append(l.pendingEntries, pendingEntry{ctx, level, l.tag, message, nowTime})
++			l.pendingEntries = append(l.pendingEntries, entry)
+ 			l.startAccess.Unlock()
+ 			return
+ 		}
+ 		l.startAccess.Unlock()
+ 	}
+-	l.output(ctx, level, l.tag, message, nowTime)
++	l.output(entry)
+ }
+ 
+ func (l *observableLogger) Trace(args ...any) {
+diff --git a/log/receiver.go b/log/receiver.go
+new file mode 100644
+index 0000000..513dfe1
+--- /dev/null
++++ b/log/receiver.go
+@@ -0,0 +1,16 @@
++package log
++
++import "context"
++
++// Receiver is an optional instance-local consumer of admitted, non-TRACE
++// entries. It must not block, re-enter the logger or retain the context.
++type Receiver interface {
++	Enabled() bool
++	TryLog(level Level, tag, message string)
++}
++
++type receiverKey struct{}
++
++func WithReceiver(ctx context.Context, receiver Receiver) context.Context {
++	return context.WithValue(ctx, receiverKey{}, receiver)
++}
 diff --git a/option/mieru.go b/option/mieru.go
 new file mode 100644
 index 0000000..a9ca4d1
@@ -641,7 +1246,7 @@ index 0000000..67d10e8
 +	return nil
 +}
 diff --git a/protocol/http/inbound.go b/protocol/http/inbound.go
-index 5d1c6e5..e00ce82 100644
+index 791a3ff..2bc87da 100644
 --- a/protocol/http/inbound.go
 +++ b/protocol/http/inbound.go
 @@ -3,6 +3,7 @@ package http
@@ -681,15 +1286,52 @@ index 5d1c6e5..e00ce82 100644
  	return inbound, nil
  }
  
-@@ -94,7 +95,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+@@ -94,7 +95,9 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
  		}
  		conn = tlsConn
  	}
 -	err := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
-+	err := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), h.authenticator.Load(), adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), metadata.Source, onClose)
++	authenticator := h.authenticator.Load()
++	handler := userHandler{Inbound: h, authEnabled: authenticator != nil}
++	err := http.HandleConnectionEx(ctx, conn, http.NewReader(conn), authenticator, adapter.NewUpstreamHandler(metadata, handler.newUserConnection, handler.streamUserPacketConnection), metadata.Source, onClose)
  	if err != nil {
  		conn.Close()
  		if onClose != nil {
+@@ -104,11 +107,18 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+ 	}
+ }
+ 
+-func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++// Keep both callbacks on the authentication mode used by this handshake.
++// A concurrent UpdateUsers must not change how a detoured user is attributed.
++type userHandler struct {
++	*Inbound
++	authEnabled bool
++}
++
++func (h userHandler) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	user, loaded := auth.UserFromContext[string](ctx)
+-	if h.authenticator == nil || !loaded {
++	if !h.authEnabled || !loaded {
+ 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+ 		h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+ 		return
+@@ -118,11 +128,11 @@ func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata
+ 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+ }
+ 
+-func (h *Inbound) streamUserPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++func (h userHandler) streamUserPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	user, loaded := auth.UserFromContext[string](ctx)
+-	if h.authenticator == nil || !loaded {
++	if !h.authEnabled || !loaded {
+ 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
+ 		h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+ 		return
 diff --git a/protocol/http/user.go b/protocol/http/user.go
 new file mode 100644
 index 0000000..ece5afd
@@ -1561,7 +2203,7 @@ index 0000000..1e132e7
 +	return h.UpdateUsers(common.Map(users, func(u option.ShadowsocksUser) string { return u.Name }), common.Map(users, func(u option.ShadowsocksUser) string { return u.Password }))
 +}
 diff --git a/protocol/socks/inbound.go b/protocol/socks/inbound.go
-index b37fa9c..1190ceb 100644
+index 5ef8c33..96d9fc2 100644
 --- a/protocol/socks/inbound.go
 +++ b/protocol/socks/inbound.go
 @@ -4,6 +4,7 @@ import (
@@ -1605,15 +2247,53 @@ index b37fa9c..1190ceb 100644
  	return inbound, nil
  }
  
-@@ -73,7 +74,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -73,7 +74,9 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
  }
  
  func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 -	err := socks.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), h.listener, h.udpTimeout, metadata.Source, onClose)
-+	err := socks.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), h.authenticator.Load(), adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), h.listener, h.udpTimeout, metadata.Source, onClose)
++	authenticator := h.authenticator.Load()
++	handler := userHandler{Inbound: h, authEnabled: authenticator != nil}
++	err := socks.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), authenticator, adapter.NewUpstreamHandler(metadata, handler.newUserConnection, handler.streamUserPacketConnection), h.listener, h.udpTimeout, metadata.Source, onClose)
  	N.CloseOnHandshakeFailure(conn, onClose, err)
  	if err != nil {
  		if E.IsClosedOrCanceled(err) {
+@@ -84,11 +87,18 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+ 	}
+ }
+ 
+-func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++// Keep both callbacks on the authentication mode used by this handshake.
++// A concurrent UpdateUsers must not change how a detoured user is attributed.
++type userHandler struct {
++	*Inbound
++	authEnabled bool
++}
++
++func (h userHandler) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	user, loaded := auth.UserFromContext[string](ctx)
+-	if h.authenticator == nil || !loaded {
++	if !h.authEnabled || !loaded {
+ 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+ 		h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+ 		return
+@@ -98,12 +108,12 @@ func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata
+ 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+ }
+ 
+-func (h *Inbound) streamUserPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++func (h userHandler) streamUserPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	metadata.OriginDestination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
+ 	user, loaded := auth.UserFromContext[string](ctx)
+-	if h.authenticator == nil || !loaded {
++	if !h.authEnabled || !loaded {
+ 		if !metadata.Destination.IsValid() {
+ 			h.logger.InfoContext(ctx, "inbound packet connection")
+ 		} else {
 diff --git a/protocol/socks/user.go b/protocol/socks/user.go
 new file mode 100644
 index 0000000..d7fb4c1
@@ -1882,6 +2562,60 @@ index 99c069c..2ecfb7e 100644
  	if user == "" {
  		user = F.ToString(userIndex)
  	} else {
+diff --git a/protocol/vless/node_log_test.go b/protocol/vless/node_log_test.go
+new file mode 100644
+index 0000000..5ea2f48
+--- /dev/null
++++ b/protocol/vless/node_log_test.go
+@@ -0,0 +1,48 @@
++package vless
++
++import (
++	"bytes"
++	"context"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++)
++
++type rejectedConnectionLog struct{ lines []string }
++
++func (r *rejectedConnectionLog) Enabled() bool { return true }
++func (r *rejectedConnectionLog) TryLog(level log.Level, tag, body string) {
++	r.lines = append(r.lines, log.FormatLevel(level)+" "+tag+" "+body)
++}
++func TestNodeLogInbound(t *testing.T) {
++	t.Run("F2-01/vless-native-error", func(t *testing.T) {
++		sink := &rejectedConnectionLog{}
++		ctx := log.WithReceiver(context.Background(), sink)
++		var out bytes.Buffer
++		f := log.NewDefaultFactory(ctx, log.Formatter{DisableColors: true}, &out, "", nil, false)
++		f.SetLevel(log.LevelWarn)
++		if err := f.Start(); err != nil {
++			t.Fatal(err)
++		}
++		defer f.Close()
++		inbound, err := NewInbound(ctx, nil, f.NewLogger("inbound/vless"), "in", option.VLESSInboundOptions{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		a, b := net.Pipe()
++		defer a.Close()
++		defer b.Close()
++		_ = a.SetDeadline(time.Now().Add(2 * time.Second))
++		go func() { _, _ = b.Write(bytes.Repeat([]byte{255}, 32)) }()
++		inbound.(*Inbound).NewConnection(ctx, a, adapter.InboundContext{}, nil)
++		t.Logf("raw=%q copy=%q", out.String(), sink.lines)
++		if len(sink.lines) != 1 || !strings.HasPrefix(sink.lines[0], "error inbound/vless ") || !strings.Contains(sink.lines[0], "unknown version") || strings.Count(out.String(), "unknown version") != 1 {
++			t.Fatal("native failure lost")
++		}
++	})
++}
 diff --git a/protocol/vless/user.go b/protocol/vless/user.go
 new file mode 100644
 index 0000000..6d24cf0
@@ -2118,7 +2852,7 @@ index 2c24dde..5bb39a5 100644
  	clashMode := service.PtrFromContext[clashmode.Manager](m.ctx)
  	if clashMode != nil {
 diff --git a/route/route.go b/route/route.go
-index 729deba..88a82c9 100644
+index ebb4fcc..2ba4de3 100644
 --- a/route/route.go
 +++ b/route/route.go
 @@ -161,6 +161,15 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
@@ -2172,7 +2906,7 @@ index 729deba..88a82c9 100644
  		metadata.ResetRuleCache()
  		if !currentRule.Match(&metadata) {
  			continue
-@@ -611,13 +630,15 @@ func (r *Router) matchRule(
+@@ -609,13 +628,15 @@ func (r *Router) matchRule(
  	selectedRule adapter.Rule, selectedRuleIndex int,
  	buffers []*buf.Buffer, packetBuffers []*N.PacketBuffer, fatalErr error,
  ) {

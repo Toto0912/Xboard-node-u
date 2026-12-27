@@ -145,6 +145,14 @@ if [ "$1" = config ] && [ "$2" = metadata ]; then
     printf '{"config_mode":"instances","version":"v2.4.3","instance_count":1,"instances":[{"mode":"standalone"}]}\n' > "$out"
     exit 0
 fi
+if [ "$1" = upgrade-check ]; then
+    case "$2" in
+        capability) echo startup-v1 ;;
+        preflight) echo "$*" >> "$FIXTURE/preflight.log"; [ "$CASE" != invalid-native ] || exit 1 ;;
+        *) exit 2 ;;
+    esac
+    exit 0
+fi
 if [ "$1" = config ] && [ "$2" = deployment-port ]; then
     echo 0
     exit 0
@@ -167,7 +175,7 @@ MODE=standalone
 MODE_GIVEN=1
 if [ "$CASE" = conflict ]; then
     PANEL_URL="https://panel.example.com"
-elif [ "$CASE" = force ]; then
+elif [ "$CASE" = force ] || [ "$CASE" = invalid-native ]; then
     FORCE_RECONFIGURE=1
 fi
 perform_install
@@ -192,6 +200,15 @@ perform_install
         p_keep = subprocess.run(["bash", "-c", harness], env={**env, "CASE": "existing"}, capture_output=True, text=True)
         assert p_keep.returncode != 0, (p_keep.stdout, p_keep.stderr)
         assert (root / "etc" / "config.yml").read_text() == "# custom\n"
+
+        # Even the no-start standalone branch must pass staged native checks.
+        before = set((root / "etc" / "backups").iterdir())
+        bad = subprocess.run(["bash", "-c", harness], env={**env, "CASE": "invalid-native"}, capture_output=True, text=True)
+        assert bad.returncode != 0
+        assert (root / "etc" / "config.yml").read_text() == "# custom\n"
+        assert before == set((root / "etc" / "backups").iterdir())
+        checked = (root / "preflight.log").read_text().splitlines()
+        assert len(checked) == 2 and all("--node " in line and "--working-dir " + tmp + "/etc" in line for line in checked)
 
         # --force-reconfigure overwrites with backup.
         p_force = subprocess.run(["bash", "-c", harness], env={**env, "CASE": "force"}, capture_output=True, text=True)
@@ -298,6 +315,14 @@ def maintenance_rollback(previous, candidate, resets, succeeds, reset_error=Fals
     harness = r'''
 source "$INSTALLER"
 CURRENT_STATE=managed
+BACKUP_PATH="$FIXTURE/backup"
+mkdir "$BACKUP_PATH"
+BINARY_PATH="$FIXTURE/node"
+CLI_PATH="$FIXTURE/cli"
+CONFIG_FILE="$FIXTURE/config"
+CREDENTIALS_FILE="$FIXTURE/credentials"
+INSTALLER_COPY_PATH="$FIXTURE/script"
+INSTALL_META="$FIXTURE/meta"
 SERVICE_PATH="$FIXTURE/unit"
 systemctl() {
     case "$1" in

@@ -8,7 +8,7 @@ VERSION ?= $(shell cat VERSION 2>/dev/null || git describe --tags --always --dir
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 REPOSITORY ?= $(GITHUB_REPOSITORY)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X main.commit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown) -X main.releaseRepository=$(REPOSITORY)
-BUILD_TAGS := with_quic with_utls with_wireguard with_clash_api
+BUILD_TAGS := with_quic with_utls with_wireguard with_clash_api http2legacy
 
 .PHONY: prepare verify-prepared
 verify-prepared:
@@ -56,7 +56,7 @@ clean:
 
 # Build Docker image
 docker:
-	docker build -t xboard-node:$(VERSION) -t xboard-node:latest .
+	docker build --build-arg VERSION="$(VERSION)" -t xboard-node:$(VERSION) -t xboard-node:latest .
 
 # Install to system (single node, legacy compat)
 install: build

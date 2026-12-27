@@ -52,8 +52,9 @@ import (
 //  3. "file" (if both CertFile and KeyFile paths are provided)
 //  4. "none" (default)
 type Manager struct {
-	mu  sync.Mutex
-	cfg config.CertConfig
+	appLog *nlog.NodeLog
+	mu     sync.Mutex
+	cfg    config.CertConfig
 
 	// Atomic so the ACME renewal goroutine can swap without racing readers.
 	mat atomic.Pointer[certMaterial]
@@ -220,7 +221,7 @@ func certMatchesSelfDomain(certPEM []byte, domain string) bool {
 
 func (m *Manager) persistSelfPEMLocked(cert, key []byte) {
 	if err := writeSelfPEM(m.cfg.CertDir, m.cfg.Domain, cert, key); err != nil {
-		nlog.Core().Warn("cert: failed to persist self-signed pair", "dir", m.cfg.CertDir, "error", err)
+		nlog.Use(m.appLog).Warn("cert: failed to persist self-signed pair", "dir", m.cfg.CertDir, "error", err)
 	}
 }
 
@@ -277,13 +278,13 @@ func (m *Manager) persistPEMLocked(cert, key []byte) {
 		return
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		nlog.Core().Warn("cert: failed to create cert_dir", "dir", dir, "error", err)
+		nlog.Use(m.appLog).Warn("cert: failed to create cert_dir", "dir", dir, "error", err)
 		return
 	}
 	certPath := filepath.Join(dir, "cert.pem")
 	keyPath := filepath.Join(dir, "key.pem")
 	if err := writePair(certPath, keyPath, cert, key); err != nil {
-		nlog.Core().Warn("cert: failed to persist pair", "dir", dir, "error", err)
+		nlog.Use(m.appLog).Warn("cert: failed to persist pair", "dir", dir, "error", err)
 		return
 	}
 	m.ownedPersisted = true
@@ -359,7 +360,7 @@ func (m *Manager) loadPersistedFrom(certName, keyName string, markOwned bool) bo
 		return false
 	}
 	if err := validateKeyPair(certPEM, keyPEM); err != nil {
-		nlog.Core().Warn("cert: persisted cert invalid, will regenerate", "error", err)
+		nlog.Use(m.appLog).Warn("cert: persisted cert invalid, will regenerate", "error", err)
 		return false
 	}
 	m.mu.Lock()
@@ -371,7 +372,7 @@ func (m *Manager) loadPersistedFrom(certName, keyName string, markOwned bool) bo
 		m.ownedKeyDigest = sha256.Sum256(keyPEM)
 	}
 	m.mu.Unlock()
-	nlog.Core().Info("cert: loaded persisted certificate from disk", "dir", dir)
+	nlog.Use(m.appLog).Info("cert: loaded persisted certificate from disk", "dir", dir)
 	return true
 }
 
@@ -711,7 +712,7 @@ func (m *Manager) startFile() error {
 		return err
 	}
 	m.storePEM(material.CertPEM, material.KeyPEM)
-	nlog.Core().Debug("TLS certificate loaded from files", "cert", cfg.CertFile, "key", cfg.KeyFile)
+	nlog.Use(m.appLog).Debug("TLS certificate loaded from files", "cert", cfg.CertFile, "key", cfg.KeyFile)
 	return nil
 }
 
@@ -766,7 +767,7 @@ func (m *Manager) startSelfSigned() error {
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
 	m.storePEM(certPEM, keyPEM)
-	nlog.Core().Info("self-signed certificate generated (in-memory)", "domain", domain, "valid_years", 10)
+	nlog.Use(m.appLog).Info("self-signed certificate generated (in-memory)", "domain", domain, "valid_years", 10)
 	return nil
 }
 
@@ -792,7 +793,7 @@ func (m *Manager) startContent() error {
 		return fmt.Errorf("invalid certificate content: %w", err)
 	}
 	m.storePEM(certPEM, keyPEM)
-	nlog.Core().Info("TLS certificate loaded from panel content (in-memory)")
+	nlog.Use(m.appLog).Info("TLS certificate loaded from panel content (in-memory)")
 	return nil
 }
 
@@ -1000,7 +1001,7 @@ func (m *Manager) loadPEMFromStorage(ctx context.Context, storage certmagic.Stor
 func (m *Manager) handleACMERenewal(evtCtx context.Context, rt *acmeRuntime, storage certmagic.Storage, issuerKey, domain string) bool {
 	certPEM, keyPEM, err := readPEMFromStorage(evtCtx, storage, issuerKey, domain)
 	if err != nil {
-		nlog.Core().Error("failed to reload cert after renewal", "domain", domain, "error", err)
+		nlog.Use(m.appLog).Error("failed to reload cert after renewal", "domain", domain, "error", err)
 		return false
 	}
 	m.mu.Lock()
@@ -1013,7 +1014,7 @@ func (m *Manager) handleACMERenewal(evtCtx context.Context, rt *acmeRuntime, sto
 			m.notifyRenewedLocked()
 		}
 		m.mu.Unlock()
-		nlog.Core().Info("TLS certificate reloaded after renewal", "domain", domain)
+		nlog.Use(m.appLog).Info("TLS certificate reloaded after renewal", "domain", domain)
 		return true
 	}
 	if m.tx != nil && m.tx.oldRuntime == rt {
@@ -1022,4 +1023,9 @@ func (m *Manager) handleACMERenewal(evtCtx context.Context, rt *acmeRuntime, sto
 	}
 	m.mu.Unlock()
 	return false
+}
+
+// SetLogger binds application events before the component starts.
+func (m *Manager) SetLogger(logger *nlog.NodeLog) {
+	m.appLog = logger
 }

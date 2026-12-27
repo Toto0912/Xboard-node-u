@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 
 	"github.com/cedar2025/xboard-node/internal/model"
@@ -20,6 +21,22 @@ type RestoredError struct {
 
 func (e *RestoredError) Error() string { return "restored previous configuration: " + e.Cause.Error() }
 func (e *RestoredError) Unwrap() error { return e.Cause }
+
+// ErrInvalidOptions identifies native parser failures, independently of
+// whether the current kernel was left running.
+var ErrInvalidOptions = errors.New("parse sing-box options")
+
+// Only expose positions in the merged native configuration. A parser may
+// echo an entire custom rule, an unknown key supplied by a user, or a value.
+var rulePosition = regexp.MustCompile(`(?:route|dns)\.rules\[[0-9]{1,9}\](?:\.rules\[[0-9]{1,9}\])*(?:\.(?:outbound|server|action|method)\b)?`)
+
+// RulePosition identifies an allowlisted location in the merged options.
+func RulePosition(err error) string {
+	if err == nil {
+		return ""
+	}
+	return rulePosition.FindString(err.Error())
+}
 
 // ErrResourcePreparation signals that the running instance was never stopped.
 var ErrResourcePreparation = errors.New("prepare kernel resources")

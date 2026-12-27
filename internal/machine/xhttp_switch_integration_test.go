@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/logstore"
+	"github.com/cedar2025/xboard-node/internal/upgradecheck"
 	"github.com/gorilla/websocket"
 	xcore "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
@@ -231,6 +233,23 @@ func TestMachineXHTTPTransportSwitchPreservesOtherConnections(t *testing.T) {
 				Node:   config.NodeConfig{TrackInterval: 60, PullInterval: pull, DeviceReportInterval: 60},
 				WS:     config.WSConfig{DiscoveryInterval: 3600},
 			})
+			attachMachineHistory(t, o)
+			store := upgradecheck.Store{Dir: t.TempDir() + "/startup"}
+			request, err := store.Begin("test.yml", "test", 6*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := store.Attach("test.yml", "test")
+			if tr == nil {
+				t.Fatal("no startup observer")
+			}
+			t.Cleanup(func() {
+				tr.Close()
+				if err := store.Cancel(request); err != nil {
+					t.Error(err)
+				}
+			})
+			o.SetStartup(tr.Reset([]*config.Config{o.cfg})[0])
 			target.Close()
 			sibling.Close()
 			ctx, cancel := context.WithCancel(context.Background())
@@ -266,7 +285,12 @@ func TestMachineXHTTPTransportSwitchPreservesOtherConnections(t *testing.T) {
 			switchTestEcho(t, tcp, "target before switch")
 			o.mu.Lock()
 			old := o.nodes[7]
+			initial := old.scope.Identity()
+			siblingID := o.nodes[8].scope.Identity()
 			o.mu.Unlock()
+			if initial.Kernel != "singbox" || initial.Phase != "active" || initial.Generation != 1 {
+				t.Fatal(initial)
+			}
 
 			var ws *websocket.Conn
 			push := func() {
@@ -297,7 +321,7 @@ func TestMachineXHTTPTransportSwitchPreservesOtherConnections(t *testing.T) {
 				t.Fatal("old child stopped without reporting the existing flow's upload and download")
 			}
 			tcp.SetReadDeadline(time.Now().Add(3 * time.Second))
-			_, err := tcp.Read(make([]byte, 1))
+			_, err = tcp.Read(make([]byte, 1))
 			if err == nil {
 				t.Fatal("old TCP flow remained readable after sing-box stopped")
 			}
@@ -325,6 +349,19 @@ func TestMachineXHTTPTransportSwitchPreservesOtherConnections(t *testing.T) {
 			}
 			switchTestEcho(t, xhttp, "target after duplicate config")
 			switchTestEcho(t, sameHost, "sibling after duplicate config")
+			o.mu.Lock()
+			final := o.nodes[7].scope.Identity()
+			afterSibling := o.nodes[8].scope.Identity()
+			o.mu.Unlock()
+			if final.Kernel != "xray" || final.BindingID != initial.BindingID || final.Generation != initial.Generation+1 || final.Phase != "active" || siblingID != afterSibling {
+				t.Fatal(initial, final, siblingID, afterSibling)
+			}
+			summary, err := store.Wait(t.Context(), request, "test", logstore.ProcessAt(os.Getpid()), func(context.Context) error { return nil })
+			if err != nil || !strings.Contains(summary, "running=2") {
+				t.Fatalf("A07 replacement not confirmed: %s %v", summary, err)
+			}
+			t.Logf("A07 handoff %s", summary)
+			t.Logf("F3-08/11 machine switch=%s:%d->%s:%d binding=%s target_echo=true sibling_unchanged=true previous_traffic=%v", initial.Kernel, initial.Generation, final.Kernel, final.Generation, final.BindingID, targetTrafficReported.Load())
 			if siblingTransport == "xhttp" {
 				fresh := switchTestStream(t, siblingPort, "xhttp", echo.Addr().String())
 				switchTestEcho(t, fresh, "fresh connection to the original Xray sibling")

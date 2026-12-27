@@ -26,10 +26,16 @@ var (
 	ErrNodeRevoked        = errors.New("panel revoked node binding")
 )
 
+var agentVersion = "dev"
+
+// SetAgentVersion is called once at startup, before any panel clients run.
+func SetAgentVersion(version string) { agentVersion = version }
+
 // Client communicates with the Xboard panel API.
 // When machineID > 0 the client uses machine-level authentication
 // (machine_id + token) instead of the legacy (token + node_type) scheme.
 type Client struct {
+	appLog          *nlog.NodeLog
 	resolveDNS      bool
 	baseURL         string
 	token           string
@@ -153,6 +159,10 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 		"swap": map[string]interface{}{"total": swap[0], "used": swap[1]},
 		"disk": map[string]interface{}{"total": disk[0], "used": disk[1]},
 	}
+	// A machine reports its version once, on its own status endpoint.
+	if c.machineID == 0 {
+		status["agent_version"] = agentVersion
+	}
 	payload["status"] = status
 
 	if len(metrics) > 0 {
@@ -251,7 +261,7 @@ func (c *Client) GetConfigContext(ctx context.Context) (*NodeConfig, string, err
 	}
 	defer drainAndClose(resp.Body)
 
-	if resp.StatusCode == http.StatusNotModified {
+	if resp.StatusCode == http.StatusNotModified || resp.StatusCode == http.StatusNoContent {
 		return nil, "", nil
 	}
 	if resp.StatusCode == http.StatusConflict && resp.Header.Get("X-Xboard-Config-Error") == "dns_resolve_unsupported" {
@@ -275,10 +285,54 @@ func (c *Client) GetConfigContext(ctx context.Context) (*NodeConfig, string, err
 	return cfg, resp.Header.Get("ETag"), nil
 }
 
+// Validate the wire type before weak conversion. Decode one top-level key
+// at a time so null and duplicate fields cannot masquerade as withdrawal.
+func nodeConfigFields(body []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	invalid := errors.New("invalid JSON object")
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return nil, invalid
+	}
+	raw := make(map[string]any)
+	const field = "kernel_log_level"
+	for dec.More() {
+		tok, err := dec.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok {
+			return nil, invalid
+		}
+		var v any
+		if err = dec.Decode(&v); err != nil {
+			return nil, invalid
+		}
+		if strings.EqualFold(key, field) {
+			if _, dup := raw[field]; dup || key != field {
+				return nil, errors.New("ambiguous kernel_log_level")
+			}
+			value, ok := v.(string)
+			if !ok {
+				return nil, errors.New("kernel_log_level must be a string")
+			}
+			v, err = config.PanelLogLevel(value)
+			if err != nil {
+				return nil, err
+			}
+		}
+		raw[key] = v
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, invalid
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, invalid
+	}
+	return raw, nil
+}
+
 func decodeNodeConfig(body []byte) (*NodeConfig, error) {
-	var raw map[string]interface{}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("%w: invalid JSON object", ErrIncompatibleConfig)
+	raw, err := nodeConfigFields(body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrIncompatibleConfig, err)
 	}
 	var cfg NodeConfig
 	// Use mapstructure for weak type conversion (string -> int, bool -> string, etc.)
@@ -447,6 +501,7 @@ func (c *Client) ReportMachineStatusContext(ctx context.Context, cpu float64, me
 		"swap": map[string]interface{}{"total": swap[0], "used": swap[1]},
 		"disk": map[string]interface{}{"total": disk[0], "used": disk[1]},
 	}
+	payload["agent_version"] = agentVersion
 	if netIn >= 0 && netOut >= 0 {
 		payload["net"] = map[string]interface{}{"in_speed": netIn, "out_speed": netOut}
 	}
@@ -541,7 +596,7 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
 
-	nlog.Core().Debug("panel request", "method", method, "path", path)
+	nlog.Use(c.appLog).Debug("panel request", "method", method, "path", path)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -555,7 +610,7 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 		c.apiFailure.Add(1)
 	}
 
-	nlog.Core().Debug("panel response", "method", method, "path", path, "status", resp.StatusCode)
+	nlog.Use(c.appLog).Debug("panel response", "method", method, "path", path, "status", resp.StatusCode)
 	return resp, nil
 }
 
@@ -599,4 +654,9 @@ func (c *Client) SnapshotMetrics() APIMetrics {
 		Success: c.apiSuccess.Load(),
 		Failure: c.apiFailure.Load(),
 	}
+}
+
+// SetLogger binds application events before the component starts.
+func (c *Client) SetLogger(logger *nlog.NodeLog) {
+	c.appLog = logger
 }

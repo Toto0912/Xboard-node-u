@@ -33,7 +33,7 @@ func CheckCustomConfig(cfg config.KernelConfig, custom M, standalone *config.Sta
 	delete(built, "inbounds") // Credentials and generated certificates are startup inputs.
 	opts, err := parseOptions(ctx, built)
 	if err != nil {
-		return err
+		return preflightRuleError(err, built, custom, cfg)
 	}
 	clients, err := checkLocalClients(opts, unknownWorkingDir)
 	if err != nil {
@@ -78,6 +78,51 @@ func CheckCustomConfig(cfg config.KernelConfig, custom M, standalone *config.Sta
 		}
 	}
 	return nil
+}
+
+// PreflightRuleError carries only allowlisted paths. The original parser
+// error remains available to the local validator, never to upgrade output.
+type PreflightRuleError struct {
+	Source, Position string
+	cause            error
+}
+
+func (e *PreflightRuleError) Error() string { return e.cause.Error() }
+func (e *PreflightRuleError) Unwrap() error { return e.cause }
+
+func preflightRuleError(err error, built, custom M, cfg config.KernelConfig) error {
+	field := kernel.RulePosition(err)
+	// Ignore rule-like text in an arbitrary key, file name or parser value.
+	if field == "" || !strings.HasPrefix(err.Error(), kernel.ErrInvalidOptions.Error()+": "+field) {
+		return err
+	}
+	e := &PreflightRuleError{Position: field, cause: err}
+	section, rest, _ := strings.Cut(field, ".rules[")
+	index, tail, _ := strings.Cut(rest, "]")
+	i, _ := strconv.Atoi(index) // RulePosition limits indices to nine decimal digits.
+	merged, _ := built[section].(M)
+	rules, _ := config.CustomConfigObjects(merged["rules"])
+	if i >= len(rules) || rules[i] == nil {
+		return e
+	}
+	// The builder reuses raw rule maps. Identify the actual outer rule,
+	// even after prepending file rules or expanding structured rules.
+	target := reflect.ValueOf(rules[i]).Pointer()
+	locate := func(items []M, path string) bool {
+		for j, item := range items {
+			if reflect.ValueOf(item).Pointer() == target {
+				e.Source = fmt.Sprintf("%s[%d]%s", path, j, tail)
+				return true
+			}
+		}
+		return false
+	}
+	external, _ := custom[section].(M)
+	fileRules, _ := config.CustomConfigObjects(external["rules"])
+	if !locate(fileRules, "kernel.custom_config."+section+".rules") && section == "route" {
+		locate(cfg.CustomRoute, "kernel.custom_route")
+	}
+	return e
 }
 
 func checkGroupTiming(tag string, group *option.URLTestOutboundOptions) error {

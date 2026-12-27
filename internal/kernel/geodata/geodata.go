@@ -57,7 +57,7 @@ func EnsureContext(ctx context.Context, dir string, needGeoIP, needGeoSite bool,
 	var firstErr error
 	for _, f := range files {
 		if err := ensureFile(ctx, dir, f.name, f.url); err != nil {
-			nlog.Core().Warn("geo database auto-download failed", "file", f.name, "error", err)
+			nlog.FromContext(ctx).Warn("geo database auto-download failed", "file", f.name, "error", err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -82,12 +82,12 @@ func ensureFile(ctx context.Context, dir, name, url string) error {
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
-		nlog.Core().Info("geo database missing, downloading automatically", "file", name, "url", url)
+		nlog.FromContext(ctx).Info("geo database missing, downloading automatically", "file", name, "url", url)
 		if err := atomicDownload(dst, url); err != nil {
 			return nil, err
 		}
 		if fi, err := os.Stat(dst); err == nil {
-			nlog.Core().Info("geo database ready", "file", name, "size_kb", fi.Size()/1024)
+			nlog.FromContext(ctx).Info("geo database ready", "file", name, "size_kb", fi.Size()/1024)
 		}
 		return nil, nil
 	})

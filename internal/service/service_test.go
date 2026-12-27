@@ -2623,3 +2623,7 @@ func TestResourcePreparationFailurePreservesRunningKernel(t *testing.T) {
 		t.Fatalf("unexpected extra restart: reload=%d start=%d", k.reloadCalls, k.startCalls)
 	}
 }
+
+func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
+	return s.applyKernelWithTLS(nc, users, false, s.cert.TLSCert()).applied
+}

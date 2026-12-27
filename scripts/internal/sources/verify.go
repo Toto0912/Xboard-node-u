@@ -11,11 +11,11 @@ import (
 	"path/filepath"
 )
 
-var SingBox = Kernel{Name: "sing-box", Repository: "https://github.com/SagerNet/sing-box.git", Tag: "v1.14.9", Revision: "45705f2fd5aaece9b64ee55802b5ec04e658c6a0", Patch: "sing-box-1.14.9.patch"}
+var SingBox = Kernel{Name: "sing-box", Repository: "https://github.com/SagerNet/sing-box.git", Tag: "v1.14.11", Revision: "dd41fd809165ededc39f55d8017713cc7a223b30", Patch: "sing-box-1.14.11.patch"}
 var Xray = Kernel{Name: "xray-core", Repository: "https://github.com/XTLS/Xray-core.git", Tag: "v26.11.9", Revision: "676eaf66f8f05d4d558ee7a74b4736623d3feeb9", Patch: "xray-core-26.11.9.patch"}
 var Transports = []Kernel{
-	{Name: "sing-vmess", Revision: "f97239c0f17eb5f86b032be7631c423fd543227b", Patch: "sing-vmess-user-snapshot.patch"},
-	{Name: "sing-quic", Revision: "a512d1004402f29e00a07249077335253adf1445", Patch: "sing-quic-tuic-users.patch"},
+	{Name: "sing-vmess", Revision: "389585b06e6fe2c801c1209cdf9aba5aaa2b1198", Patch: "sing-vmess-user-snapshot.patch"},
+	{Name: "sing-quic", Revision: "4e091c6056158a16dc623e6be8366ccdeb91a962", Patch: "sing-quic-tuic-users.patch"},
 }
 
 type pin struct {
@@ -27,8 +27,8 @@ func pins() []pin {
 	return []pin{
 		{SingBox, "github.com/sagernet/sing-box", SingBox.Tag},
 		{Xray, "github.com/xtls/xray-core", "v1.260327.1-0.20261109052709-676eaf66f8f0"},
-		{Transports[0], "github.com/sagernet/sing-vmess", "v0.2.9-0.20261130040717-f97239c0f17e"},
-		{Transports[1], "github.com/sagernet/sing-quic", "v0.7.2-0.20261207120018-a512d1004402"},
+		{Transports[0], "github.com/sagernet/sing-vmess", "v0.2.9-0.20261222105445-389585b06e6f"},
+		{Transports[1], "github.com/sagernet/sing-quic", "v0.7.2-0.20261222105445-4e091c605615"},
 	}
 }
 

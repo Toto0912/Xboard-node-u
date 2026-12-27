@@ -6,18 +6,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
+	"os"
 	"os/exec"
-
 	"reflect"
 	"strings"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/upgradecheck"
 )
 
 // Use the installed node for native parsing, with the same build tags as the
 // next service start. The helper reads local inputs and exits before startup.
 func validateBindingDeployment(ctx context.Context, root *config.RootConfig, dir string, inventory map[string]config.MachineRuntime) error {
+	return validateWithNode(ctx, root, dir, inventory, defaultBinaryPath, false)
+}
+
+func validateWithNode(ctx context.Context, root *config.RootConfig, dir string, inventory map[string]config.MachineRuntime, binary string, upgrade bool) error {
 	if err := validateDeploymentRuntime(root, dir, inventory); err != nil {
 		return err
 	}
@@ -32,16 +36,34 @@ func validateBindingDeployment(ctx context.Context, root *config.RootConfig, dir
 	if len(files) == 0 {
 		return nil
 	}
+	if upgrade {
+		upgradecheck.LabelInputs(os.Stderr, instances, files)
+	}
 	var input bytes.Buffer
 	if err := json.NewEncoder(&input).Encode(files); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, defaultBinaryPath, "-check-local-files")
+	args := []string{"-check-local-files"}
+	if upgrade {
+		args = append(args, "-upgrade-summary")
+	}
+	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Stdin = &input
 	cmd.Dir = dir
-	var diagnostic bytes.Buffer
+	var diagnostic boundedDiagnostic
 	cmd.Stderr = &diagnostic
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("local validation incomplete: %w", ctx.Err())
+		}
+		if upgrade {
+			for _, line := range strings.Split(diagnostic.String(), "\n") {
+				if strings.HasPrefix(line, "local preflight failed: ") {
+					return errors.New(line)
+				}
+			}
+			return fmt.Errorf("candidate local validation failed: %w", err)
+		}
 		if diagnostic.Len() != 0 {
 			return errors.New(strings.TrimSpace(diagnostic.String()))
 		}
@@ -87,3 +109,15 @@ func checkMachineChanges(old, next *config.RootConfig, inventory map[string]conf
 	}
 	return nil
 }
+
+// Do not allow verbose child diagnostics to accumulate in the upgrader.
+type boundedDiagnostic struct{ buf bytes.Buffer }
+
+func (b *boundedDiagnostic) Write(p []byte) (int, error) {
+	if left := 8192 - b.buf.Len(); left > 0 {
+		b.buf.Write(p[:min(len(p), left)])
+	}
+	return len(p), nil
+}
+func (b *boundedDiagnostic) String() string { return b.buf.String() }
+func (b *boundedDiagnostic) Len() int       { return b.buf.Len() }

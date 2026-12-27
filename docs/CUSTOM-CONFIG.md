@@ -110,9 +110,39 @@ instances:
 
 共享文件会在各个内核实例中分别加载，不代表所有节点共享同一个 DNS 缓存或内核进程。
 
+## 升级到 sing-box 1.14.11
+
+只使用默认规则时无需修改。使用面板 `custom_routes`、本地 `kernel.custom_route` 或 `kernel.custom_config` 时，请同时核对共享配置和节点覆盖项。1.14.11 会拒绝与动作无关的字段。节点保留严格校验，不会替你删除字段或改变规则顺序。
+
+例如，下面的旧规则想拒绝匹配的域名，旧版容许多余的 `outbound`。
+
+```json
+{"domain_suffix":["example.org"],"action":"reject","method":"default","outbound":"block"}
+```
+
+保留匹配条件和拒绝动作，移除多余的字段即可。
+
+```json
+{"domain_suffix":["example.org"],"action":"reject","method":"default"}
+```
+
+| 规则位置与动作 | 应检查的字段 | 修正后的片段 |
+|---|---|---|
+| `route.rules` 中的 `reject` | 移除多余的 `outbound` | 见上例 |
+| `route.rules` 中的 `route-options` | 移除多余的 `outbound` | `{"domain_suffix":["example.org"],"action":"route-options","override_port":8443}` |
+| `dns.rules` 中的 `route-options` | 移除多余的 `server` | `{"query_type":["A"],"action":"route-options","disable_cache":true}` |
+
+**不要批量删除所有 `outbound` 或 `server`。** 路由到指定出站、选择 DNS 服务器等动作仍需要对应目标。如果原意是选择出站或服务器，应使用匹配目的的路由动作，同时核对标签和优先级。Xray 保留其原有配置格式。
+
+预检提示中的下标从 0 开始。若看到 `kernel.custom_route[0].outbound (merged route.rules[1].outbound)`，请检查 YAML 里的第 1 条内联规则。它在合并后排第 2 位。若看到 `kernel.custom_config.route.rules[0].outbound`，请打开 `kernel.custom_config` 指向的文件，检查其中 `route.rules` 的第 1 条规则。
+
+预检无法精确定位时会列出可能的来源。运行时的 `merged` 位置还可能受面板和自动生成的规则影响。修改后请同时确认应拒绝的流量仍被拒绝、正常流量可以通过。
+
+使用候选节点程序时，可在与服务相同的工作目录和凭据环境下运行 `xboard-node -check-config -c /etc/xboard-node/config.yml`。此命令不启动监听、不向面板请求配置。机器模式无法确认实际子节点内核时，预检只覆盖可验证的本地输入。启用面板后还要看[启动核验结果](UPGRADE-v2.5.2.md#如何判断升级结果)。
+
 ## 示例一：Sing-box 主备 DNS
 
-将以下内容保存为 `/etc/xboard-node/custom-singbox.json`，适用于当前嵌入的 Sing-box 1.14.9：
+将以下内容保存为 `/etc/xboard-node/custom-singbox.json`，适用于当前嵌入的 sing-box 1.14.11：
 
 ```json
 {

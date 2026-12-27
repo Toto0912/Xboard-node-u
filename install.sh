@@ -63,6 +63,9 @@ OLD_HEALTH_PORT=0
 SERVICE_WORK_DIR="$INSTALL_ROOT"
 MUTATING=0
 CLEANUP_DONE=0
+STARTUP_ID=""
+STARTUP_CLI=""
+START_IDENTITY=""
 
 log_info()  { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1"; }
@@ -74,6 +77,7 @@ cleanup_tmp() {
         return
     fi
     CLEANUP_DONE=1
+    cancel_startup || log_warn "Could not remove startup request"
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
         rm -rf "$TMP_DIR"
     fi
@@ -137,8 +141,63 @@ record_service_state() {
     fi
 }
 
+preflight_upgrade() {
+    if [[ $("$TMP_DIR/xbctl" upgrade-check capability 2>/dev/null) != startup-v1 ]]; then
+        log_error "Candidate lacks managed startup checks. Existing files have not been replaced."
+        return 1
+    fi
+    "$TMP_DIR/xbctl" upgrade-check preflight --manager systemd --node "$TMP_DIR/xboard-node" \
+        --config "$1" --credentials "$2" --working-dir "$INSTALL_ROOT" --installed-config "$CONFIG_FILE"
+}
+
+cancel_startup() {
+    if [[ -n "$STARTUP_ID" ]]; then
+        "$STARTUP_CLI" upgrade-check cancel --id "$STARTUP_ID" || return 1
+        STARTUP_ID=""
+    fi
+}
+
+arm_startup() {
+    STARTUP_CLI=$1
+    START_IDENTITY=""
+    STARTUP_ID=""
+    if [[ $2 == rollback && $("$STARTUP_CLI" upgrade-check capability 2>/dev/null) != startup-v1 ]]; then
+        return 0
+    fi
+    STARTUP_ID=$("$STARTUP_CLI" upgrade-check begin --config "$CONFIG_FILE") || return 1
+    [[ "$STARTUP_ID" =~ ^[0-9a-f]{32}$ ]]
+}
+
+confirm_startup() {
+    local phase=$1
+    if ! wait_for_health; then
+        if [[ -n "$STARTUP_ID" ]]; then "$STARTUP_CLI" upgrade-check failure --id "$STARTUP_ID" || true; fi
+        if [[ "$phase" == rollback ]]; then
+            log_error "Previous files restored, but the old service did not remain healthy"
+        else
+            log_error "Candidate failed the service stability check"
+        fi
+        return 1
+    fi
+    if [[ -z "$STARTUP_ID" ]]; then
+        [[ "$phase" == rollback ]] || return 1
+        log_warn "Previous files restored and service stable. Node readiness unverified; check each binding."
+        return 0
+    fi
+    if ! "$STARTUP_CLI" upgrade-check wait --manager systemd --id "$STARTUP_ID" --identity "$START_IDENTITY"; then
+        if [[ "$phase" == rollback ]]; then
+            log_error "Previous files restored and service stable, but node readiness is unconfirmed"
+        else
+            log_error "Upgrade failed: not all required nodes were confirmed"
+        fi
+        return 1
+    fi
+    cancel_startup || return 1
+    if [[ "$phase" == rollback ]]; then log_info "Previous service restored, node startup verified"; fi
+}
+
 rollback_install() {
-    local state failed=0
+    local state failed=0 files_failed=0
     log_warn "Rolling back installation"
     if ! systemctl stop "$SERVICE_NAME" && [[ "$CURRENT_STATE" != fresh ]]; then
         log_error "Could not stop the candidate during rollback"
@@ -149,41 +208,44 @@ rollback_install() {
     fi
     if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
         if [ -f "$BACKUP_PATH/xboard-node" ]; then
-            install -m 755 "$BACKUP_PATH/xboard-node" "$BINARY_PATH"
+            install -m 755 "$BACKUP_PATH/xboard-node" "$BINARY_PATH" || files_failed=1
         else
-            rm -f "$BINARY_PATH"
+            rm -f "$BINARY_PATH" || files_failed=1
         fi
         if [ -f "$BACKUP_PATH/config.yml" ]; then
-            install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE"
+            install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE" || files_failed=1
         else
-            rm -f "$CONFIG_FILE"
+            rm -f "$CONFIG_FILE" || files_failed=1
         fi
         if [ -f "$BACKUP_PATH/credentials.env" ]; then
-            install -m 600 "$BACKUP_PATH/credentials.env" "$CREDENTIALS_FILE"
+            install -m 600 "$BACKUP_PATH/credentials.env" "$CREDENTIALS_FILE" || files_failed=1
         else
-            rm -f "$CREDENTIALS_FILE"
+            rm -f "$CREDENTIALS_FILE" || files_failed=1
         fi
         if [ -f "$BACKUP_PATH/install-meta.json" ]; then
-            install -m 644 "$BACKUP_PATH/install-meta.json" "$INSTALL_META"
+            install -m 644 "$BACKUP_PATH/install-meta.json" "$INSTALL_META" || files_failed=1
         else
-            rm -f "$INSTALL_META"
+            rm -f "$INSTALL_META" || files_failed=1
         fi
         if [ -f "$BACKUP_PATH/install.sh" ]; then
-            replace_saved_installer "$BACKUP_PATH/install.sh" || failed=1
+            replace_saved_installer "$BACKUP_PATH/install.sh" || files_failed=1
         elif [[ "$ACTION" != upgrade ]]; then
-            rm -f "$INSTALLER_COPY_PATH"
+            rm -f "$INSTALLER_COPY_PATH" || files_failed=1
         fi
         if [ -f "$BACKUP_PATH/xbctl" ]; then
-            install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH"
+            install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH" || files_failed=1
         else
-            rm -f "$CLI_PATH"
+            rm -f "$CLI_PATH" || files_failed=1
         fi
         if [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
-            install -m 644 "$BACKUP_PATH/${SERVICE_NAME}" "$SERVICE_PATH"
+            install -m 644 "$BACKUP_PATH/${SERVICE_NAME}" "$SERVICE_PATH" || files_failed=1
         else
-            rm -f "$SERVICE_PATH"
+            rm -f "$SERVICE_PATH" || files_failed=1
         fi
+    else
+        files_failed=1
     fi
+    if [[ "$files_failed" != 0 ]]; then log_error "Rollback failed restoring files. Check $BACKUP_PATH"; return 1; fi
     HEALTH_PORT=$OLD_HEALTH_PORT
     systemctl daemon-reload || failed=1
     if [[ "$WAS_ENABLED" == 1 ]] && ! systemctl is-enabled --quiet "$SERVICE_NAME"; then
@@ -191,12 +253,15 @@ rollback_install() {
     fi
     if [[ "$OLD_ACTIVE_STATE" == active ]]; then
         systemctl reset-failed "$SERVICE_NAME" >/dev/null 2>&1 || true
-        systemctl restart "$SERVICE_NAME" >/dev/null 2>&1 || true
-        if ! wait_for_health; then
-            log_error "Rollback completed but restored service did not become healthy"
-            show_recent_logs
+        if ! arm_startup "$CLI_PATH" rollback; then
+            STARTUP_ID=""
+            log_warn "Old service will use the stability check only"
+        fi
+        if ! systemctl restart "$SERVICE_NAME"; then
+            log_error "Previous files restored, but the old service could not be started"
             return 1
         fi
+        confirm_startup rollback || return 1
     elif [[ "$CURRENT_STATE" != fresh ]]; then
         state=$(systemctl show --property=ActiveState --value "$SERVICE_NAME") || return 1
         if [[ "$OLD_ACTIVE_STATE" == inactive && "$state" == failed ]]; then
@@ -209,7 +274,7 @@ rollback_install() {
         fi
     fi
     [[ "$failed" == 0 ]] || return 1
-    log_warn "Rollback complete"
+    if [[ "$OLD_ACTIVE_STATE" != active ]]; then log_warn "Previous installation state restored, service not started"; fi
 }
 
 on_error() {
@@ -218,6 +283,7 @@ on_error() {
     if [ "$exit_code" -ne 0 ]; then
         log_error "Install failed at line ${line_no} (exit=${exit_code})"
         if [[ "$MUTATING" == 1 ]]; then
+            cancel_startup || log_warn "Could not disarm candidate startup check"
             rollback_install || log_error "Rollback incomplete; check the restored files and service state"
         fi
     fi
@@ -926,7 +992,7 @@ wait_for_health() {
         if [[ -z "$first" ]]; then first=$current; fi
         [[ "$first" == "$current" ]] || return 1
         if (( attempt >= 6 )); then
-            if [[ "$HEALTH_PORT" == 0 ]] || [[ $(curl -sS --max-time 1 --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:$HEALTH_PORT/healthz") == 200 ]]; then return 0; fi
+            if [[ "$HEALTH_PORT" == 0 ]] || [[ $(curl -sS --max-time 1 --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:$HEALTH_PORT/healthz") == 200 ]]; then START_IDENTITY=$current; return 0; fi
         fi
         sleep 1
         attempt=$((attempt+1))
@@ -941,16 +1007,13 @@ show_recent_logs() {
 }
 
 start_service() {
+    arm_startup "$TMP_DIR/xbctl" candidate
     if systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
         systemctl restart "$SERVICE_NAME"
     else
         systemctl start "$SERVICE_NAME"
     fi
-    if ! wait_for_health; then
-        log_error "Service failed health check"
-        show_recent_logs
-        return 1
-    fi
+    confirm_startup candidate
 }
 
 perform_install() {
@@ -964,7 +1027,9 @@ perform_install() {
     render_config
     render_service
     record_service_state
+    SERVICE_WORK_DIR="$INSTALL_ROOT"
     load_deployment "$TMP_DIR/config.yml" "$TMP_DIR/credentials.env"
+    preflight_upgrade "$TMP_DIR/config.yml" "$TMP_DIR/credentials.env"
     backup_existing_state
     MUTATING=1
     install_staged_files
@@ -977,7 +1042,9 @@ perform_install() {
         log_warn "请先手动编辑 ${CONFIG_FILE} 进行节点配置（务必修改默认密码/端口或替换为所需的协议配置）"
         log_info "配置示例可查看项目官网：${STANDALONE_DOC_URL}"
         log_info "配置完成后请执行：xbctl enable && xbctl start"
-        log_info "CLI: ${CLI_PATH}  (run '${CLI_PATH} status' or '${CLI_PATH} log')"
+        log_info "CLI: ${CLI_PATH} status"
+        log_info "Node history in a terminal: ${CLI_PATH} log"
+        log_info "Raw service logs (may contain sensitive information): ${CLI_PATH} service logs"
         return
     fi
     start_service
@@ -1013,12 +1080,14 @@ perform_upgrade() {
     if [[ "$EXPECT_EMPTY" == 1 && "$OLD_ACTIVE_STATE" != inactive ]]; then
         log_error "--expect-empty requires a stopped service"; return 1
     fi
+    SERVICE_WORK_DIR="$INSTALL_ROOT"
     if ! load_deployment "$CONFIG_FILE" "$CREDENTIALS_FILE"; then
         return 1
     fi
     if [[ "$EXPECT_EMPTY" == 1 && "$HEALTH_PORT" != empty ]]; then
         log_error "--expect-empty could not confirm an empty deployment"; return 1
     fi
+    preflight_upgrade "$CONFIG_FILE" "$CREDENTIALS_FILE"
     "$TMP_DIR/xbctl" config metadata --config "$CONFIG_FILE" --meta "$TMP_DIR/install-meta.json" --version "$RELEASE_VERSION"
     backup_existing_state
     MUTATING=1
@@ -1033,15 +1102,14 @@ perform_upgrade() {
     if [[ "$HEALTH_PORT" == empty ]]; then
         if [[ "$OLD_ACTIVE_STATE" == active ]]; then systemctl stop "$SERVICE_NAME"; fi
         ensure_cli_link
-        log_info "Upgrade succeeded; no node bindings, service remains stopped"
+        MUTATING=0
+        log_info "Program updated. No node bindings, service remains stopped."
         return
     fi
+    arm_startup "$TMP_DIR/xbctl" candidate
     systemctl restart "$SERVICE_NAME"
-    if ! wait_for_health; then
-        log_error "Upgrade health check failed"
-        show_recent_logs
-        return 1
-    fi
+    confirm_startup candidate
+    MUTATING=0
     ensure_cli_link
     log_info "Upgrade succeeded"
 }

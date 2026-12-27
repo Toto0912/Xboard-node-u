@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"github.com/cedar2025/xboard-node/internal/logfs"
+	"github.com/cedar2025/xboard-node/internal/logpolicy"
 	"maps"
 	"os"
 	"path/filepath"
@@ -24,7 +26,7 @@ func commitBindingFiles(files []bindingFile) error {
 }
 
 // Keep originals until both the file replacements and the requested activation succeed.
-func transactBindingFiles(files []bindingFile, validate func(map[string]string) error, activate func() error) error {
+func transactBindingFiles(files []bindingFile, validate func(map[string]string) error, activate func() error) (result error) {
 	type change struct{ dst, staged, old string }
 	var changes []change
 	var temps []string
@@ -111,6 +113,27 @@ func transactBindingFiles(files []bindingFile, validate func(map[string]string) 
 		}
 		return cause
 	}
+	// Stage only live managed deployments. The daemon never commits its
+	// identity mapping until activation (including a final stop) succeeded.
+	var pending *logpolicy.Change
+	if activate != nil {
+		for _, file := range files {
+			if file.path != defaultConfigPath {
+				continue
+			}
+			var err error
+			pending, err = logpolicy.Prepare(file.path, file.data)
+			if err != nil {
+				return fmt.Errorf("stage binding revision: %w", err)
+			}
+			defer func() {
+				if err := pending.Finish(); err != nil {
+					result = errors.Join(result, fmt.Errorf("restore binding revision: %w", err))
+				}
+			}()
+			break
+		}
+	}
 	for i, c := range changes {
 		if err := os.Rename(c.staged, c.dst); err != nil {
 			return rollback(i, err)
@@ -119,6 +142,9 @@ func transactBindingFiles(files []bindingFile, validate func(map[string]string) 
 	if activate != nil {
 		if err := activate(); err != nil {
 			return rollback(len(changes), err)
+		}
+		if err := pending.Commit(); err != nil {
+			return rollback(len(changes), fmt.Errorf("commit binding revision: %w", err))
 		}
 	}
 	return nil
@@ -178,11 +204,13 @@ func bindingConfig(src string, root *config.RootConfig, update *config.Config) (
 			old[k] = v
 		}
 		delete(old, "health_port")
+		delete(old, "log_history")
+		delete(old, "log_file_rotation")
 		if err := record(old); err != nil {
 			return nil, err
 		}
 		// These fields identify only the migrated binding. Shared settings stay at root.
-		for _, k := range []string{"id", "panel", "machine", "nodes", "standalone"} {
+		for _, k := range []string{"id", "binding_revision", "panel", "machine", "nodes", "standalone"} {
 			delete(doc, k)
 		}
 	}
@@ -248,6 +276,9 @@ func bindingConfig(src string, root *config.RootConfig, update *config.Config) (
 				return v
 			}
 			m["id"] = id
+			if fresh {
+				m["binding_revision"] = logfs.Token("rev-")
+			}
 			p := section("panel")
 			p["url"] = inst.Panel.URL
 			if inst.IsMachineMode() {

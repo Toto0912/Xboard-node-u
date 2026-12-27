@@ -164,6 +164,9 @@ func serviceStartIdentity() (string, error) {
 	if props["ActiveState"] != "active" || err != nil || pid <= 0 {
 		return "", fmt.Errorf("service did not stay active: state=%s pid=%s", props["ActiveState"], props["MainPID"])
 	}
+	if _, err := strconv.ParseUint(props["NRestarts"], 10, 64); err != nil {
+		return "", errors.New("service restart count missing or invalid")
+	}
 	return props["MainPID"] + ":" + props["NRestarts"], nil
 }
 
@@ -233,7 +236,7 @@ func observeNodeStart(port int, readIdentity func() (string, error)) error {
 	}
 }
 
-func upgradeRelease(transport http.RoundTripper, repoBase, requested, arch, binDir, installerPath string, prepare func() error, record func(string, []byte) error, restart func(rollback bool) error) error {
+func upgradeRelease(transport http.RoundTripper, repoBase, requested, arch, binDir, installerPath string, prepare func(node, cli string) error, record func(string, []byte) error, restart func(rollback bool) error) error {
 	if arch != "amd64" && arch != "arm64" {
 		return fmt.Errorf("unsupported architecture: %s", arch)
 	}
@@ -301,7 +304,7 @@ func upgradeRelease(transport http.RoundTripper, repoBase, requested, arch, binD
 	}
 
 	if prepare != nil {
-		if err := prepare(); err != nil {
+		if err := prepare(filepath.Join(stage, "xboard-node"), filepath.Join(stage, "xbctl")); err != nil {
 			return err
 		}
 	}
@@ -342,12 +345,12 @@ func upgradeRelease(transport http.RoundTripper, repoBase, requested, arch, binD
 	if applyErr != nil {
 		reason := fmt.Errorf("could not activate release %s: %w", tag, applyErr)
 		if restoreErr := restore(names); restoreErr != nil {
-			return errors.Join(reason, fmt.Errorf("rollback: %w", restoreErr))
+			return errors.Join(reason, fmt.Errorf("rollback failed restoring files: %w", restoreErr))
 		}
 		if retryErr := restart(true); retryErr != nil {
-			return errors.Join(reason, fmt.Errorf("restart after rollback: %w", retryErr))
+			return errors.Join(reason, fmt.Errorf("previous files restored, service recovery incomplete: %w", retryErr))
 		}
-		return fmt.Errorf("%w (previous installation restored)", reason)
+		return fmt.Errorf("%w (previous files restored)", reason)
 	}
 	for _, name := range names {
 		if existed[name] {

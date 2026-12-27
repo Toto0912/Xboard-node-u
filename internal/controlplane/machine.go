@@ -13,11 +13,16 @@ import (
 	"github.com/cedar2025/xboard-node/internal/panel"
 )
 
+// ErrMachineSnapshotPending lets a managed startup wait for the next normal
+// discovery retry when a child could not fetch its first complete snapshot.
+var ErrMachineSnapshotPending = errors.New("machine snapshot unavailable")
+
 // MachinePanelControlPlane implements ControlPlane for a single node running
 // under the machine orchestrator. REST calls go through a per-node panel.Client
 // with machine-level auth; WS events are delivered via an externally-managed
 // PushClient supplied by the machine WS mux.
 type MachinePanelControlPlane struct {
+	appLog *nlog.NodeLog
 	client *panel.Client
 	kcfg   config.KernelConfig
 	push   PushClient // virtual push client from WS mux (may be nil)
@@ -82,7 +87,7 @@ func (p *MachinePanelControlPlane) Initial(
 	// can start immediately instead of waiting for a subsequent WS full-sync.
 	hs, err := p.client.HandshakeContext(ctx)
 	if err != nil {
-		nlog.Core().Debug("machine node handshake skipped, using REST", "error", err)
+		nlog.Use(p.appLog).Debug("machine node handshake skipped, using REST", "error", err)
 	}
 
 	bootstrap := Bootstrap{}
@@ -93,20 +98,23 @@ func (p *MachinePanelControlPlane) Initial(
 
 	configSnapshot, cfgETag, err := p.client.GetConfigContext(ctx)
 	if err != nil {
-		return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
+		if errors.Is(err, panel.ErrIncompatibleConfig) || errors.Is(err, panel.ErrMachineUnauthorized) {
+			return Bootstrap{}, fmt.Errorf("machine initial config: %w", err)
+		}
+		return Bootstrap{}, fmt.Errorf("%w: machine initial config: %w", ErrMachineSnapshotPending, err)
 	}
 	if configSnapshot == nil {
-		return Bootstrap{}, fmt.Errorf("machine initial config is nil")
+		return Bootstrap{}, fmt.Errorf("%w: machine initial config is nil", ErrMachineSnapshotPending)
 	}
 	if expected := p.handoff.Confirmed; expected != nil && *expected != MachineConfigDigest(configSnapshot) {
 		return Bootstrap{}, fmt.Errorf("machine kernel handoff config changed since preflight")
 	}
 	users, userETag, err := p.client.GetUsersContext(ctx)
 	if err != nil {
-		return Bootstrap{}, fmt.Errorf("machine initial users: %w", err)
+		return Bootstrap{}, fmt.Errorf("%w: machine initial users: %w", ErrMachineSnapshotPending, err)
 	}
 	if users == nil && (p.handoff.Confirmed != nil || p.handoff.Rollback != nil) {
-		return Bootstrap{}, fmt.Errorf("machine handoff requires a full user list")
+		return Bootstrap{}, fmt.Errorf("%w: machine handoff requires a full user list", ErrMachineSnapshotPending)
 	}
 	if p.handoff.Rollback != nil && model.ResolveKernelForTransport(configSnapshot.Network, p.kcfg.Type) != p.kcfg.Type {
 		// Use the old descriptor with the newly authorized users. Leave the panel
@@ -223,4 +231,12 @@ func (p *MachinePanelControlPlane) ReportDevices(push PushClient, devices map[in
 func (p *MachinePanelControlPlane) Metrics() APIMetrics {
 	api := p.client.SnapshotMetrics()
 	return APIMetrics{Success: api.Success, Failure: api.Failure}
+}
+
+// SetLogger binds application events before the component starts.
+func (p *MachinePanelControlPlane) SetLogger(logger *nlog.NodeLog) {
+	p.appLog = logger
+	if p.client != nil {
+		p.client.SetLogger(logger)
+	}
 }

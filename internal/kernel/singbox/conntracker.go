@@ -66,6 +66,7 @@ func (u *userStats) aliveIPList() map[string]bool {
 // Traffic snapshots use per-user counters and IP refcounts. The separate
 // connection map lets a roster change close just the revoked sessions.
 type ConnTracker struct {
+	appLog     *nlog.NodeLog
 	usersMu    sync.RWMutex
 	users      map[int]*userStats // userID → stats
 	managedTag string
@@ -157,7 +158,7 @@ func (t *ConnTracker) UpdateGlobalDevices(users map[int][]string) {
 	}
 	t.globalLastUpdate = time.Now()
 	t.globalMu.Unlock()
-	nlog.Core().Debug("global device state updated", "users", len(users))
+	nlog.Use(t.appLog).Debug("global device state updated", "users", len(users))
 }
 
 // ClearGlobalDevices resets global device state (on WS disconnect).
@@ -166,7 +167,7 @@ func (t *ConnTracker) ClearGlobalDevices() {
 	t.globalDevices = make(map[int]map[string]bool)
 	t.globalLastUpdate = time.Time{}
 	t.globalMu.Unlock()
-	nlog.Core().Debug("global device state cleared")
+	nlog.Use(t.appLog).Debug("global device state cleared")
 }
 
 // ─── adapter.ConnectionTracker ──────────────────────────────────────────────
@@ -285,7 +286,7 @@ func (t *ConnTracker) registerConn(us *userStats, uid int, uuid, ip string, mana
 	us.mu.Unlock()
 	if rejected {
 		policy.NoteDeviceLimitRejection()
-		nlog.Core().Debug("singbox: device limit exceeded", "userID", uid, "ip", ip)
+		nlog.Use(t.appLog).Debug("singbox: device limit exceeded", "userID", uid, "ip", ip)
 	}
 	return !rejected
 }
@@ -352,7 +353,7 @@ func (t *ConnTracker) checkDeviceGate(us *userStats, userID int, sourceIP string
 			return false
 		}
 	}
-	nlog.Core().Debug("device limit: total over limit, rejecting",
+	nlog.Use(t.appLog).Debug("device limit: total over limit, rejecting",
 		"userID", userID, "ip", sourceIP, "totalIPs", len(allIPs), "limit", limit)
 	return true
 }

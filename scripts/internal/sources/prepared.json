@@ -2,13 +2,13 @@
   {
     "Name": "sing-box",
     "Repository": "https://github.com/SagerNet/sing-box.git",
-    "Tag": "v1.14.9",
-    "Revision": "45705f2fd5aaece9b64ee55802b5ec04e658c6a0",
-    "Patch": "sing-box-1.14.9.patch",
+    "Tag": "v1.14.11",
+    "Revision": "dd41fd809165ededc39f55d8017713cc7a223b30",
+    "Patch": "sing-box-1.14.11.patch",
     "Module": "github.com/sagernet/sing-box",
-    "Version": "v1.14.9",
-    "PatchSHA256": "4c8f25deee2b6e7b2ae5a8eca1c4b220198deb82e4c2d892a1c4f2d0ac120e18",
-    "TreeSHA256": "6cab070b8f79c39b60ee4db6493460ac04564ace1e5896f12b84ad0d9652d3b7"
+    "Version": "v1.14.11",
+    "PatchSHA256": "9cb5c2ae04198f0b0231223a16425c3c1930f2b4e859420076e4514c67abf928",
+    "TreeSHA256": "a5559fa45376308c21106ae561b7302d010985ac5241aba2b699b623554b7a19"
   },
   {
     "Name": "xray-core",
@@ -18,29 +18,29 @@
     "Patch": "xray-core-26.11.9.patch",
     "Module": "github.com/xtls/xray-core",
     "Version": "v1.260327.1-0.20261109052709-676eaf66f8f0",
-    "PatchSHA256": "f4c387018b4612b22d2d204ed9afc084286a85b9d821553f30793739408ce30e",
-    "TreeSHA256": "bd661517339ccd59f3be46a3e0ef3c7b553165aebc9ff7b4143fbc3f99bbcba2"
+    "PatchSHA256": "c16b3267fa064c74edc340912a16291eb2257553f592767a5c81946090f430ae",
+    "TreeSHA256": "6bae11e46cdbae4c0e227ab1a56ffb4f89f6a94583f69bd174ba11c1ff102a4c"
   },
   {
     "Name": "sing-vmess",
     "Repository": "",
     "Tag": "",
-    "Revision": "f97239c0f17eb5f86b032be7631c423fd543227b",
+    "Revision": "389585b06e6fe2c801c1209cdf9aba5aaa2b1198",
     "Patch": "sing-vmess-user-snapshot.patch",
     "Module": "github.com/sagernet/sing-vmess",
-    "Version": "v0.2.9-0.20261130040717-f97239c0f17e",
+    "Version": "v0.2.9-0.20261222105445-389585b06e6f",
     "PatchSHA256": "70858ae01de8dc3430dda2d132d30b1fec93af81b5835bd49efa2433d8fed455",
-    "TreeSHA256": "a6b1e03190f40fbde45e8e34761ba13eca8925da3fbeb25398b02d968460c34c"
+    "TreeSHA256": "02fa1a91dcd6525435a64f75dde21986fd18b870ef269e75f89bd5c10cc00113"
   },
   {
     "Name": "sing-quic",
     "Repository": "",
     "Tag": "",
-    "Revision": "a512d1004402f29e00a07249077335253adf1445",
+    "Revision": "4e091c6056158a16dc623e6be8366ccdeb91a962",
     "Patch": "sing-quic-tuic-users.patch",
     "Module": "github.com/sagernet/sing-quic",
-    "Version": "v0.7.2-0.20261207120018-a512d1004402",
+    "Version": "v0.7.2-0.20261222105445-4e091c605615",
     "PatchSHA256": "f41fee0c18e0634d29afc5f37bafdaa18e0750e4d03dd5d9dc5a6e80ae8a3b42",
-    "TreeSHA256": "fbafe83f19483743506f0486f0bf662a9cbb30e1b4931920a5e783171e50555e"
+    "TreeSHA256": "13a27a4f56abb36ed6598ce1a75e9c1726671efd7d169c9467ab36d230208520"
   }
 ]

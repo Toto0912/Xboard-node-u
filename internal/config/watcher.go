@@ -160,7 +160,6 @@ func (w *Watcher) reload() {
 		nlog.Core().Error("config reload failed, keeping current config", "error", err)
 		return
 	}
-	nlog.Core().Info("config reloaded successfully")
 	w.onChange(root)
 }
 

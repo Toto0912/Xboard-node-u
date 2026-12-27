@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cedar2025/xboard-node/internal/logevent"
+	"github.com/cedar2025/xboard-node/internal/logstore"
 	"io"
 	"math"
 	"net"
@@ -32,6 +34,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/cedar2025/xboard-node/internal/porthopping"
 	"github.com/cedar2025/xboard-node/internal/tracker"
+	"github.com/cedar2025/xboard-node/internal/upgradecheck"
 )
 
 const maxImmediateStaleRetries = 2
@@ -55,11 +58,20 @@ type Service struct {
 	baseCertInit      bool
 	panelCertOverride bool
 
+	level      levelStatus
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
 
 	// nodeLog is the logger with node context for this service instance.
-	nodeLog *nlog.NodeLog
+	nodeLog       *nlog.NodeLog // owned by the service loop
+	callbackLog   atomic.Pointer[nlog.NodeLog]
+	startup       *upgradecheck.Node
+	rosterKnown   bool
+	waitingConfig *model.NodeSpec
+	waitingValid  bool
+	rejection     rejectedUpdate
+	appLog        *nlog.NodeLog
+	scope         *logstore.Scope
 
 	// appliedState tracks the configuration, users, and TLS certificate that
 	// are currently successfully running in the kernel.
@@ -107,6 +119,8 @@ type Service struct {
 
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type kernelApplyResult struct {
+	err             error
+	cold            bool
 	applied         bool
 	preserved       bool             // candidate preparation left the running instance untouched
 	rolledBackUsers []model.UserSpec // non-nil only when rollback started this exact list
@@ -249,7 +263,7 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
 
-	return &Service{
+	svc := &Service{
 		cfg:          cfg,
 		source:       cp,
 		sink:         cp,
@@ -266,9 +280,58 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		wsStatus:     controlplane.NewStatusMailbox(),
 		pullResults:  make(chan pullResult, 1),
 	}
+	// Install once. A speed callback can outlive the kernel that triggered it.
+	st.SetLogCallback(func(msg string) {
+		if logger := svc.callbackLog.Load(); logger != nil {
+			logger.Info(fmt.Sprintf("speedtracker: %s active_limiters=%d", msg, st.LimitedUserCount()))
+		}
+	})
+	return svc
 }
 
-func (s *Service) Run(ctx context.Context) error {
+// SetLogScope must precede Run, including certificate and control-plane
+// initialization. A child never writes through the shared prefix cache.
+func (s *Service) SetLogScope(scope *logstore.Scope) {
+	if scope == nil {
+		return
+	}
+	s.scope = scope
+	s.appLog = nlog.Core().ForScope(scope, scope.Identity)
+	for _, component := range []any{s.source, s.cert, s.kernel} {
+		if v, ok := component.(interface{ SetLogger(*nlog.NodeLog) }); ok {
+			v.SetLogger(s.appLog)
+		}
+	}
+	if v, ok := s.kernel.(logevent.Producer); ok {
+		v.SetLogOwner(scope)
+	}
+}
+
+func (s *Service) forNode(protocol string, port int) *nlog.NodeLog {
+	logger := nlog.ForNode(protocol, port)
+	if s.scope != nil {
+		return logger.ForScope(s.scope, s.scope.Identity)
+	}
+	return logger
+}
+
+func (s *Service) Run(ctx context.Context) (runErr error) {
+	defer func() {
+		if runErr != nil {
+			switch {
+			case errors.Is(runErr, controlplane.ErrMachineSnapshotPending):
+				s.startup.Set(upgradecheck.Pending)
+			case errors.Is(runErr, kernel.ErrInvalidOptions):
+				s.startup.Set(upgradecheck.Invalid)
+			default:
+				s.startup.Set(upgradecheck.Failed)
+			}
+			s.scope.Status("failed")
+			s.logger().Error("node service failed", "error", runErr)
+		} else {
+			s.scope.Status("stopped")
+		}
+	}()
 	if owner, ok := s.source.(interface{ CloseIdleConnections() }); ok {
 		defer owner.CloseIdleConnections()
 	}
@@ -277,6 +340,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {
+		s.logger().Error("certificate startup failed", "error", err)
 		return fmt.Errorf("cert manager: %w", err)
 	}
 	defer s.cert.Stop()
@@ -289,6 +353,7 @@ func (s *Service) Run(ctx context.Context) error {
 	// Stop accepting traffic before the final report can block on HTTP.
 	defer s.pushReportSync(FinalReportTimeout)
 	defer s.stopKernel()
+	defer s.startup.Set(upgradecheck.Pending)
 
 	// Set up tickers
 	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
@@ -323,6 +388,7 @@ func (s *Service) Run(ctx context.Context) error {
 	var discovery <-chan pushDiscoveryResult
 
 	for {
+		s.reportStartup()
 		select {
 		case <-ctx.Done():
 			return nil
@@ -347,19 +413,19 @@ func (s *Service) Run(ctx context.Context) error {
 			// When WebSocket is connected, skip frequent REST polling unless a
 			// forced reconciliation is still pending (e.g. after backoff or apply failure).
 			if s.wsClient != nil && s.wsClient.IsConnected() {
-				if s.hasPendingForceResync() {
-					nlog.Core().Debug("retrying pending forced REST reconciliation")
+				if s.hasPendingForceResync() || s.retryLogLevel() {
+					s.logger().Debug("retrying pending forced REST reconciliation")
 					s.pullViaAPIWithOptions(ctx, true)
 				}
 				continue
 			}
-			nlog.Core().Debug("polling from API (ws not connected)")
+			s.logger().Debug("polling from API (ws not connected)")
 			s.pullViaAPIAsync(ctx)
 
 		case <-wsReconcileTicker.C:
 			s.staleImmediateRetries = 0
 			if s.source != nil && s.source.SupportsPolling() && s.wsClient != nil && s.wsClient.IsConnected() {
-				nlog.Core().Debug("ws periodic reconciliation pull")
+				s.logger().Debug("ws periodic reconciliation pull")
 				s.pullViaAPIWithOptions(ctx, true)
 			}
 
@@ -437,7 +503,13 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		}
 		return fmt.Errorf("initial config is nil")
 	}
+	bootstrap.Config, err = s.normalizeLevel(bootstrap.Config)
+	if err != nil {
+		s.logger().Error("runtime config validation failed", "error", err)
+		return err
+	}
 	if err := validateCandidateFields(s.cfg, s.kernel.Protocols(), bootstrap.Config); err != nil {
+		s.logger().Error("runtime config validation failed", "error", err)
 		return err
 	}
 
@@ -449,9 +521,10 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	if s.machineMailbox != nil {
 		bootstrap.Users, userConflict = s.machineMailbox.ArbitrateUsers(bootstrap.Users)
 	}
+	s.rosterKnown = bootstrap.Users != nil && !userConflict
 	s.stageUserState(bootstrap.Users, "")
 
-	nlog.Core().Info("initial snapshot ready",
+	s.logger().Info("initial snapshot ready",
 		"protocol", bootstrap.Config.Protocol,
 		"port", bootstrap.Config.ServerPort,
 		"users", len(bootstrap.Users),
@@ -461,6 +534,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		return err
 	}
 	if err := validateTLSRequirements(bootstrap.Config, s.cert.TLSCert()); err != nil {
+		s.logger().Error("certificate startup failed", "error", err)
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -468,8 +542,19 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	}
 
 	if len(bootstrap.Users) == 0 {
-		nlog.Core().Warn("no users, kernel will not start until users are available")
-	} else if !s.startKernel(bootstrap.Config, bootstrap.Users) {
+		s.level.stage(bootstrap.Config.KernelLogLevel)
+		s.syncIdleStatus()
+		if s.rosterKnown && !s.configPending {
+			if s.waitingCanBeReported() {
+				s.logger().Warn("no users, kernel will not start until users are available")
+			}
+		} else {
+			s.logger().Info("waiting for a complete configuration and user list")
+		}
+	} else if initial := s.applyKernelWithTLS(bootstrap.Config, bootstrap.Users, false, s.cert.TLSCert()); !initial.applied {
+		if errors.Is(initial.err, kernel.ErrInvalidOptions) {
+			return fmt.Errorf("start kernel: %w", kernel.ErrInvalidOptions)
+		}
 		return fmt.Errorf("start kernel")
 	}
 	s.cert.Commit()
@@ -486,7 +571,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	return nil
 }
 
-// applyRemoteOverrides updates service-level settings (log level, cert config)
+// applyRemoteOverrides updates service-level certificate settings
 // from the panel's NodeConfig. Returns true if cert paths changed (kernel restart needed).
 func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) (bool, error) {
 	if nc == nil {
@@ -497,18 +582,10 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 		s.baseCertInit = true
 	}
 
-	prevLogLevel := s.cfg.Kernel.LogLevel
-	// Dynamic Log Level (Kernel)
-	if nc.KernelLogLevel != "" && nc.KernelLogLevel != s.cfg.Kernel.LogLevel {
-		nlog.Core().Info("cert: kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", nc.KernelLogLevel)
-		s.cfg.Kernel.LogLevel = nc.KernelLogLevel
-	}
-
 	// Certificate configuration from panel (panel-first: takes precedence over local config)
 	if nc.CertConfig != nil {
 		changed, err := s.applyNodeCert(ctx, nc.CertConfig)
 		if err != nil {
-			s.cfg.Kernel.LogLevel = prevLogLevel
 			return false, err
 		}
 		s.panelCertOverride = true
@@ -527,7 +604,6 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 		}
 		changed, err := s.applyNodeCert(ctx, &restored)
 		if err != nil {
-			s.cfg.Kernel.LogLevel = prevLogLevel
 			return false, err
 		}
 		s.panelCertOverride = false
@@ -536,7 +612,7 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 
 	// Legacy fields (deprecated: prefer cert_config)
 	if nc.AutoTLS != s.cfg.Cert.AutoTLS {
-		nlog.Core().Info("cert: auto_tls policy changed (deprecated field)", "new", nc.AutoTLS)
+		s.logger().Info("cert: auto_tls policy changed (deprecated field)", "new", nc.AutoTLS)
 		s.cfg.Cert.AutoTLS = nc.AutoTLS
 	}
 	if nc.Domain != "" && nc.Domain != s.cfg.Cert.Domain {
@@ -558,7 +634,7 @@ func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) 
 
 	changed, err := s.cert.Reconfigure(ctx, cfgCopy)
 	if err != nil {
-		nlog.Core().Error("failed to apply runtime cert config", "mode", cfgCopy.CertMode, "error", err)
+		s.logger().Error("failed to apply runtime cert config", "mode", cfgCopy.CertMode, "error", err)
 		return false, err
 	}
 	s.cfg.Cert = cfgCopy
@@ -567,7 +643,7 @@ func (s *Service) applyNodeCert(ctx context.Context, newCfg *config.CertConfig) 
 		if s.nodeLog != nil {
 			s.nodeLog.Info(msg)
 		} else {
-			nlog.Core().Info(msg)
+			s.logger().Info(msg)
 		}
 	}
 	return changed, nil
@@ -640,7 +716,7 @@ func (s *Service) requestWSResync(ctx context.Context, reason string) {
 	if s.nodeLog != nil {
 		s.nodeLog.Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
 	} else {
-		nlog.Core().Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
+		s.logger().Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
 	}
 	s.pullViaAPIWithOptions(ctx, true)
 }
@@ -673,11 +749,11 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		s.wsDisconnectAt = time.Time{}
 		s.metricsMu.Unlock()
 		if status.ConfigPending {
-			nlog.Core().Warn("ws configuration pending")
+			s.logger().Warn("ws configuration pending")
 		} else if s.nodeLog != nil {
 			s.nodeLog.Info("ws connected")
 		} else {
-			nlog.Core().Info("ws connected")
+			s.logger().Info("ws connected")
 		}
 	} else {
 		s.metricsMu.Lock()
@@ -688,7 +764,7 @@ func (s *Service) handleWSStatus(ctx context.Context, status controlplane.Status
 		if s.nodeLog != nil {
 			s.nodeLog.Info("ws disconnected")
 		} else {
-			nlog.Core().Info("ws disconnected")
+			s.logger().Info("ws disconnected")
 		}
 	}
 	if status.Connected || status.NeedsResync {
@@ -719,7 +795,7 @@ func (s *Service) discoverPush(ctx context.Context) pushDiscoveryResult {
 func (s *Service) applyPushDiscovery(ctx context.Context, result pushDiscoveryResult) {
 	client, err := result.client, result.err
 	if err != nil || ctx.Err() != nil {
-		nlog.Core().Debug("push discovery failed", "error", err)
+		s.logger().Debug("push discovery failed", "error", err)
 		return
 	}
 	if client == nil && s.wsClient == nil {
@@ -747,6 +823,7 @@ func (s *Service) applyPushDiscovery(ctx context.Context, result pushDiscoveryRe
 
 // handleWSEvent processes data events received via WebSocket
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
+	defer s.syncIdleStatus()
 	switch event.Type {
 	case controlplane.EventConfigPending:
 		s.recoveryConfigHash = ""
@@ -757,46 +834,55 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if event.Config == nil {
 			return
 		}
-		newConfigHash := computeConfigHash(event.Config)
-		if s.machineMailbox == nil && s.configPending && s.lastConfigHash == newConfigHash && s.recoveryConfigHash == newConfigHash {
-			return // duplicate recovery notice while its authoritative poll is pending
-		}
+		s.startup.Set(upgradecheck.Pending)
 		s.configMutSeq++
+		normalized, err := s.normalizeLevel(event.Config)
+		if err != nil {
+			s.holdConfigGrants()
+			s.logger().Warn("ws config validation failed", "error", err)
+			return
+		}
+		event.Config = normalized
+		newConfigHash := computeConfigHash(event.Config)
 		if err := validateCandidateFields(s.cfg, s.kernel.Protocols(), event.Config); err != nil {
 			s.recoveryConfigHash = ""
 			s.holdConfigGrants()
-			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
+			s.logger().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
 		// Advance generation even on hash equality so ABA WS coalescing (C0 -> C1 -> C0)
 		// still invalidates any in-flight REST snapshot carrying intermediate C1.
-		if newConfigHash == s.lastConfigHash {
+		if newConfigHash == s.lastConfigHash && !s.retryLogLevel() {
 			s.reconcileRecoveredConfig(ctx, newConfigHash)
 			return
 		}
-		// Initialize nodeLog on first config
-		if s.nodeLog == nil {
-			s.nodeLog = nlog.ForNode(event.Config.Protocol, event.Config.ServerPort)
+		if s.levelOnly(event.Config, false) {
+			if err := s.changeLevel(event.Config, newConfigHash); err != nil {
+				s.logger().Warn("ws kernel log level pending", "error", err)
+				return
+			}
+			if resetter, ok := s.source.(interface{ ResetConfigETag() }); ok {
+				resetter.ResetConfigETag()
+			}
+			return
 		}
-		s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(event.Users)))
 		s.metricsMu.RLock()
 		prevConfig := s.lastConfig
 		s.metricsMu.RUnlock()
 		prevConfigHash := s.lastConfigHash
 		prevCertCfg := cloneCertConfig(s.cfg.Cert)
-		prevLogLevel := s.cfg.Kernel.LogLevel
 		prevPanelCertOverride := s.panelCertOverride
 
 		if _, err := s.applyRemoteOverrides(ctx, event.Config); err != nil {
 			s.holdConfigGrants()
-			nlog.Core().Warn("ws remote overrides failed, keeping existing config", "error", err)
-			s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
+			s.logger().Warn("ws remote overrides failed, keeping existing config", "error", err)
+			s.restoreCertOverrideRollback(prevCertCfg, prevPanelCertOverride)
 			return
 		}
 		if err := validateTLSRequirements(event.Config, s.cert.TLSCert()); err != nil {
 			s.holdConfigGrants()
-			nlog.Core().Warn("ws post-override TLS validation failed, keeping existing config", "error", err)
-			s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
+			s.logger().Warn("ws post-override TLS validation failed, keeping existing config", "error", err)
+			s.restoreCertOverrideRollback(prevCertCfg, prevPanelCertOverride)
 			return
 		}
 
@@ -804,14 +890,16 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		s.lastConfig = event.Config
 		s.metricsMu.Unlock()
 		s.lastConfigHash = newConfigHash
-		if !s.applyConfigWithUsers(s.safeUsersForRestart()).applied {
+		change := s.applyConfigWithUsers(s.safeUsersForRestart())
+		if !change.applied {
 			s.holdConfigGrants()
 			s.metricsMu.Lock()
 			s.lastConfig = prevConfig
 			s.metricsMu.Unlock()
 			s.lastConfigHash = prevConfigHash
-			s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
+			s.restoreCertOverrideRollback(prevCertCfg, prevPanelCertOverride)
 		} else {
+			s.level.refresh = false
 			s.cert.Commit()
 			s.reconcileRecoveredConfig(ctx, newConfigHash)
 			if s.source != nil {
@@ -821,10 +909,17 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			}
 		}
 
+		s.configOutcome(change, newConfigHash)
+
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
 			return
 		}
+		s.startup.Set(upgradecheck.Pending)
+		if !s.rosterKnown && len(event.Users) == 0 && s.lastConfig != nil && !s.configPending && !s.kernel.IsRunning() && s.waitingCanBeReported() {
+			s.logger().Info("configuration staged, waiting for users")
+		}
+		s.rosterKnown = true
 		// Advance generation before hash early-return so ABA WS coalescing ([A] -> [A,B] -> [A])
 		// still rejects an in-flight REST snapshot carrying [A,B].
 		s.userMutSeq++
@@ -853,6 +948,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if len(event.DeltaUsers) == 0 {
 			return
 		}
+		s.startup.Set(upgradecheck.Pending)
 		s.userMutSeq++
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
@@ -871,7 +967,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		}
 
 	default:
-		nlog.Core().Debug(fmt.Sprintf("unknown ws event: %v", event.Type))
+		s.logger().Debug(fmt.Sprintf("unknown ws event: %v", event.Type))
 	}
 }
 
@@ -891,10 +987,13 @@ func (s *Service) handleCertRenewal(ctx context.Context) {
 		return
 	}
 
-	nlog.Core().Info("certificate renewed, reloading kernel")
+	s.startup.Set(upgradecheck.Pending)
+	s.logger().Info("certificate renewed, reloading kernel")
 	result := s.applyKernelWithTLS(cfg, users, s.kernel.IsRunning(), tls)
 	if result.applied {
 		s.cert.AckRenewedThrough(generation)
+	} else {
+		s.configOutcome(result, "")
 	}
 }
 
@@ -911,14 +1010,14 @@ func (s *Service) pullViaAPIWithOptions(ctx context.Context, forceFull bool) {
 	if forceFull && !s.hasPendingForceResync() {
 		s.wsResyncWanted.Add(1)
 	}
-	force := forceFull || s.hasPendingForceResync()
+	force := forceFull || s.hasPendingForceResync() || s.retryLogLevel()
 
 	if !s.pullActive.CompareAndSwap(false, true) {
-		nlog.Core().Debug("pull already in progress, skipping")
+		s.logger().Debug("pull already in progress, skipping")
 		return
 	}
 	if s.pullBackoff.shouldSkip() {
-		nlog.Core().Debug("skipping pull due to backoff")
+		s.logger().Debug("skipping pull due to backoff")
 		s.pullActive.Store(false)
 		return
 	}
@@ -942,7 +1041,7 @@ func (s *Service) pullViaAPIWithOptions(ctx context.Context, forceFull bool) {
 		}
 		snapshot, err := s.source.Poll(ctx)
 		if err != nil {
-			nlog.Core().Error("poll control plane failed", "error", err)
+			s.logger().Error("poll control plane failed", "error", err)
 			s.pullBackoff.onFailure()
 			if snapshot.Users == nil && !snapshot.ConfigPending {
 				s.pullActive.Store(false)
@@ -988,6 +1087,7 @@ func (s *Service) pullViaAPIWithOptions(ctx context.Context, forceFull bool) {
 
 // applyPullResult processes the result of an async pullViaAPI on the main goroutine.
 func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
+	defer s.syncIdleStatus()
 	if s.machineMailbox != nil && s.machineMailbox.HasPendingConfig() {
 		s.drainMachineMailbox(ctx)
 	}
@@ -998,17 +1098,43 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	configStale := result.configMutSeq != s.configMutSeq
 	usersStale := result.userMutSeq != s.userMutSeq
 	if configStale {
-		nlog.Core().Debug("discarding stale REST config superseded by WS update")
+		s.logger().Debug("discarding stale REST config superseded by WS update")
 		result.config = nil
 		result.commitConfig = nil
 	}
 	if usersStale {
-		nlog.Core().Debug("discarding stale REST users superseded by WS update")
+		s.logger().Debug("discarding stale REST users superseded by WS update")
 		result.users = nil
 		result.commitUsers = nil
 	}
 
+	if result.config != nil || result.configRejected || result.users != nil && result.userHash != s.lastUserHash || result.certChanged {
+		s.startup.Set(upgradecheck.Pending)
+	}
+	// Treat an equal full snapshot differently from a 304 while recovering.
+	if !configStale && !result.configRejected && result.configConfirmed && result.config == nil && s.retryLogLevel() {
+		result.config = s.lastConfig
+	}
+	if result.configRejected {
+		result.config = nil
+	}
+	if result.config != nil {
+		normalized, err := s.normalizeLevel(result.config)
+		if err != nil {
+			s.logger().Warn("runtime config validation failed", "error", err)
+			result.configRejected = true
+			result.config = nil
+		} else {
+			result.config = normalized
+			result.configHash = computeConfigHash(normalized)
+			if result.configHash == s.lastConfigHash && !s.retryLogLevel() {
+				result.configConfirmed = true
+				result.config = nil
+			}
+		}
+	}
 	configChanged := false
+	levelFailed := false
 	configOK := !result.configRejected && (!s.configPending || (!configStale && (result.configConfirmed || result.config != nil)))
 	usersOK := !s.usersNeedsReapply
 
@@ -1017,11 +1143,10 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	s.metricsMu.RUnlock()
 	prevConfigHash := s.lastConfigHash
 	prevCertCfg := cloneCertConfig(s.cfg.Cert)
-	prevLogLevel := s.cfg.Kernel.LogLevel
 	prevPanelCertOverride := s.panelCertOverride
 
 	if result.certChanged {
-		nlog.Core().Info("certificate renewed, kernel restart needed")
+		s.logger().Info("certificate renewed, kernel restart needed")
 		configChanged = true
 	}
 
@@ -1029,27 +1154,31 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 	if result.config != nil {
 		if err := validateCandidateFields(s.cfg, s.kernel.Protocols(), result.config); err != nil {
-			nlog.Core().Warn("runtime config validation failed", "error", err)
+			s.logger().Warn("runtime config validation failed", "error", err)
 			result.config = nil
 			configOK = false
+		} else if !result.certChanged && s.levelOnly(result.config, result.users != nil && computeUserHash(result.users) != s.lastUserHash) {
+			if err := s.changeLevel(result.config, result.configHash); err != nil {
+				s.logger().Warn("REST kernel log level pending", "error", err)
+				configOK = false
+				levelFailed = true
+			} else {
+				appliedConfig = result.config
+			}
+			result.config = nil
 		} else {
 			if _, err := s.applyRemoteOverrides(ctx, result.config); err != nil {
-				nlog.Core().Warn("remote overrides apply failed, keeping existing config", "error", err)
-				s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
+				s.logger().Warn("remote overrides apply failed, keeping existing config", "error", err)
+				s.restoreCertOverrideRollback(prevCertCfg, prevPanelCertOverride)
 				result.config = nil
 				configOK = false
 			} else if err := validateTLSRequirements(result.config, s.cert.TLSCert()); err != nil {
-				nlog.Core().Warn("post-override TLS validation failed, keeping existing config", "error", err)
-				s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
+				s.logger().Warn("post-override TLS validation failed, keeping existing config", "error", err)
+				s.restoreCertOverrideRollback(prevCertCfg, prevPanelCertOverride)
 				result.config = nil
 				configOK = false
 			} else {
 				configChanged = true
-				// Initialize or update node logger
-				if s.nodeLog == nil {
-					s.nodeLog = nlog.ForNode(result.config.Protocol, result.config.ServerPort)
-				}
-				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
 				s.metricsMu.Lock()
 				s.lastConfig = result.config
 				s.metricsMu.Unlock()
@@ -1061,7 +1190,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 	// A rejected candidate cannot authorize new credentials or relax limits.
 	// Publish the restricted list to the mailbox as well as the running kernel.
-	if !configOK && !configStale {
+	if !configOK && !configStale && !levelFailed {
 		s.holdConfigGrants()
 	}
 	if (!configOK || (s.configPending && configStale)) && result.users != nil {
@@ -1122,8 +1251,9 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		}
 	}
 
+	var change kernelApplyResult
 	if configChanged {
-		change := s.applyConfigWithUsers(target)
+		change = s.applyConfigWithUsers(target)
 		if !change.applied {
 			s.holdConfigGrants()
 			configOK = false
@@ -1132,7 +1262,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			s.lastConfig = prevConfig
 			s.metricsMu.Unlock()
 			s.lastConfigHash = prevConfigHash
-			s.restoreCertOverrideRollback(prevCertCfg, prevLogLevel, prevPanelCertOverride)
+			s.restoreCertOverrideRollback(prevCertCfg, prevPanelCertOverride)
 			if usersChanged {
 				target = model.IntersectUsers(s.appliedState.Users, target)
 				result.userHash = computeUserHash(target)
@@ -1171,23 +1301,38 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		usersOK = false
 	}
 	if result.users != nil && usersOK && !mailboxConflict {
+		if !invalidRoster && configOK {
+			if !s.rosterKnown && len(result.users) == 0 && !configChanged && s.lastConfig != nil && !s.kernel.IsRunning() && s.waitingCanBeReported() {
+				s.logger().Info("configuration staged, waiting for users")
+			}
+			s.rosterKnown = true
+		}
 		s.usersNeedsReapply = false
 		if !configStale && configOK {
 			s.configPending = false
+			s.rejection = rejectedUpdate{}
 		}
 	}
 	if invalidRoster && usersOK {
 		s.invalidRosterPending = true
 		s.usersNeedsReapply = true
 	}
-	if !configStale && configOK && result.commitConfig != nil {
-		result.commitConfig()
+	if !configStale && configOK {
+		if appliedConfig != nil || result.configConfirmed {
+			s.level.refresh = false
+		}
+		if result.commitConfig != nil && !s.retryLogLevel() {
+			result.commitConfig()
+		}
 	}
 	if result.users != nil && usersOK && !s.configPending && !mailboxConflict && result.commitUsers != nil {
 		result.commitUsers()
 	}
 	if s.machineMailbox != nil && appliedConfig != nil {
 		s.machineMailbox.SyncConfigBaseline(appliedConfig)
+	}
+	if configChanged && (result.config != nil || !change.applied) {
+		s.configOutcome(change, result.configHash)
 	}
 	if !invalidRoster && result.forced && result.users != nil && !mailboxConflict && !configStale && !usersStale && configOK && usersOK {
 		if result.resyncGen > s.wsResyncDone.Load() {
@@ -1204,7 +1349,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			s.staleImmediateRetries++
 			immediateRetry = true
 		} else {
-			nlog.Core().Debug("deferring further forced resync retry to next poll tick after repeated WS overlap")
+			s.logger().Debug("deferring further forced resync retry to next poll tick after repeated WS overlap")
 		}
 	} else {
 		s.staleImmediateRetries = 0
@@ -1222,9 +1367,8 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 
 // ─── User state helpers ─────────────────────────────────────────────────────
 
-func (s *Service) restoreCertOverrideRollback(prevCertCfg config.CertConfig, prevLogLevel string, prevOverride bool) {
+func (s *Service) restoreCertOverrideRollback(prevCertCfg config.CertConfig, prevOverride bool) {
 	s.cfg.Cert = prevCertCfg
-	s.cfg.Kernel.LogLevel = prevLogLevel
 	s.panelCertOverride = prevOverride
 	s.cert.Rollback()
 
@@ -1322,17 +1466,18 @@ func (s *Service) rememberUsers(users []model.UserSpec, hash string) {
 	s.lastUserHash = hash
 }
 
-// startKernel starts (or restarts) the kernel with the given config/users and
-// records the successfully applied state. Returns false on error.
-func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
-	return s.applyKernelWithTLS(nc, users, false, s.cert.TLSCert()).applied
+func (s *Service) logger() *nlog.NodeLog {
+	if s.appLog != nil {
+		return s.appLog
+	}
+	return nlog.Core()
 }
 
 func (s *Service) stopKernel() {
 	s.stopKernelInstance()
 	if s.portHopping != nil {
 		if err := s.portHopping.Close(); err != nil {
-			nlog.Core().Error("failed to clean HY2 redirects", "error", err)
+			s.logger().Error("failed to clean HY2 redirects", "error", err)
 		}
 	}
 }
@@ -1342,11 +1487,15 @@ const FinalReportTimeout = time.Minute
 
 func (s *Service) stopKernelInstance() {
 	s.kernel.Stop()
+	s.level.effective = ""
+	if s.lastConfig != nil && s.level.pending == nil {
+		s.level.stage(s.lastConfig.KernelLogLevel)
+	}
 	// Both backends retain cumulative counters across stops. Process only the
 	// delta since the preceding sample, including on repeated stops.
 	traffic, _, _, err := s.kernel.GetUserTraffic(context.Background())
 	if err != nil {
-		nlog.Core().Warn("failed to collect final traffic", "error", err)
+		s.logger().Warn("failed to collect final traffic", "error", err)
 	} else if len(traffic) != 0 {
 		s.tracker.Process(traffic, nil, 0)
 	}
@@ -1374,10 +1523,13 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 	}
 	spec, err := porthopping.NewSpec(nc.ListenIP, portRange, nc.ServerPort)
 	if err != nil {
-		nlog.Core().Error("invalid HY2 redirects", "error", err)
+		result.err = err
+		result.preserved = s.kernel.IsRunning()
+		s.logger().Error("invalid HY2 redirects", "error", err)
 		return result
 	}
 	wasStopped := s.clearActivityIfStopped()
+	result.cold = wasStopped
 	preserved := false
 	retain := func(err error) bool {
 		var restored *kernel.RestoredError
@@ -1388,18 +1540,27 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 		result.preserved = !wasStopped && errors.Is(err, kernel.ErrResourcePreparation)
 		return result.preserved
 	}
+	var effective string
+	verify := func() error {
+		var err error
+		effective, err = s.verifyStartedLevel(nc)
+		return err
+	}
 	activate := func() error {
 		if reload {
 			if err := s.kernel.Reload(nc, users, tlsCert); err == nil {
-				return nil
+				return verify()
 			} else if retain(err) {
 				preserved = true
 				return err
 			} else {
-				nlog.Core().Warn("reload failed, restarting", "error", err)
+				s.logger().Warn("reload failed, restarting", "error", err)
 			}
 		}
 		err := s.kernel.Start(nc, users, tlsCert)
+		if err == nil {
+			return verify()
+		}
 		preserved = retain(err)
 		return err
 	}
@@ -1410,7 +1571,17 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 		s.stopKernelInstance()
 		if old := s.appliedState.Config; old != nil && len(s.appliedState.Users) > 0 {
 			if err := s.trackKernelListener(old, func() error {
-				return s.kernel.Start(old, s.appliedState.Users, s.appliedState.TLSCert)
+				if err := s.kernel.Start(old, s.appliedState.Users, s.appliedState.TLSCert); err != nil {
+					return err
+				}
+				actual, err := s.verifyStartedLevel(old)
+				if err != nil {
+					s.level.markUnknown()
+					return err
+				}
+				s.level.confirm(old.KernelLogLevel, actual)
+				s.scope.Level(actual)
+				return nil
 			}); err != nil {
 				return err
 			}
@@ -1436,24 +1607,30 @@ func (s *Service) applyKernelWithTLS(nc *model.NodeSpec, users []model.UserSpec,
 		s.trackAndEnforce(context.Background())
 	}
 	if err != nil {
-		nlog.Core().Error("failed to start kernel", "error", err)
+		if !s.kernel.IsRunning() {
+			s.scope.Status("failed")
+		}
+		result.err = err
+		if wasStopped && !s.kernel.IsRunning() {
+			s.logger().Error("failed to start kernel", "error", err)
+		}
 		return result
 	}
 
+	// The listener and log threshold have committed. Publish the new
+	// prefix before updating buckets, which can invoke the callback here.
+	s.nodeLog = s.forNode(nc.Protocol, nc.ServerPort)
+	s.callbackLog.Store(s.nodeLog)
 	s.publishUserPolicy(users)
 	s.appliedState.Config = nc
+	s.level.confirm(nc.KernelLogLevel, effective)
+	s.scope.Level(effective)
 	s.appliedState.Users = cloneUsersNonNil(users)
 	s.appliedState.TLSCert = cloneTLSCert(tlsCert)
 
-	// Initialize node logger on first successful start
-	if s.nodeLog == nil {
-		s.nodeLog = nlog.ForNode(nc.Protocol, nc.ServerPort)
+	if !reload {
+		s.nodeLog.Info(fmt.Sprintf("started, %d users", len(users)))
 	}
-	s.speedTracker.SetLogCallback(func(msg string) {
-		fullMsg := fmt.Sprintf("speedtracker: %s active_limiters=%d", msg, s.speedTracker.LimitedUserCount())
-		s.nodeLog.Info(fullMsg)
-	})
-	s.nodeLog.Info(fmt.Sprintf("started, %d users", len(users)))
 	result.applied = true
 	return result
 }
@@ -1498,7 +1675,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		return false
 	}
 	if err != nil {
-		nlog.Core().Warn("user update failed, rebuilding from the requested list", "error", err)
+		s.logger().Warn("user update failed, rebuilding from the requested list", "error", err)
 		return s.rebuildUsers(users)
 	}
 	s.publishUserPolicy(users)
@@ -1519,7 +1696,7 @@ func (s *Service) invalidRoster(users []model.UserSpec) bool {
 		return false
 	}
 	if err := v.ValidateRoster(s.lastConfig, users); err != nil {
-		nlog.Core().Warn("roster validation failed", "error", err)
+		s.logger().Warn("roster validation failed", "error", err)
 		return true
 	}
 	return false
@@ -1534,6 +1711,7 @@ func (s *Service) rebuildUsers(users []model.UserSpec) bool {
 		s.rememberUsers(users, "")
 	} else {
 		s.recordUserApplyFailure(users, result.rolledBackUsers)
+		s.configOutcome(result, "")
 	}
 	return result.applied
 }
@@ -1563,7 +1741,7 @@ func (s *Service) awaitAuthoritativeRoster(err error) bool {
 	if !s.hasPendingForceResync() {
 		s.wsResyncWanted.Add(1)
 	}
-	nlog.Core().Warn("incomplete native user update, awaiting full REST roster", "error", err)
+	s.logger().Warn("incomplete native user update, awaiting full REST roster", "error", err)
 	return true
 }
 
@@ -1593,6 +1771,7 @@ func (s *Service) reconcileRecoveredConfig(ctx context.Context, hash string) {
 }
 
 func (s *Service) holdConfigGrants() {
+	s.startup.Set(upgradecheck.Pending)
 	if !s.configPending {
 		s.recoveryConfigHash = ""
 	}
@@ -1644,7 +1823,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		} else {
 			added, err = s.kernel.AddUsers(deltaUsers)
 			if err != nil && !errors.Is(err, kernel.ErrRosterReconciliation) {
-				nlog.Core().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))
+				s.logger().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))
 				_, _, err = s.kernel.UpdateUsers(merged)
 			}
 		}
@@ -1653,7 +1832,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 		if err != nil {
-			nlog.Core().Warn(fmt.Sprintf("user delta add failed: %v, restarting kernel", err))
+			s.logger().Warn(fmt.Sprintf("user delta add failed: %v, restarting kernel", err))
 			if !s.rebuildUsers(merged) {
 				s.pullViaAPIWithOptions(ctx, true)
 				return
@@ -1699,7 +1878,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		s.appliedState.Users = s.stageUserState(filtered, "")
 		removed, err := s.kernel.RemoveUsers(deltaUsers)
 		if err != nil && !errors.Is(err, kernel.ErrRosterReconciliation) {
-			nlog.Core().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
+			s.logger().Warn(fmt.Sprintf("RemoveUsers failed: %v, falling back to UpdateUsers", err))
 			_, _, err = s.kernel.UpdateUsers(filtered)
 		}
 		if s.awaitAuthoritativeRoster(err) {
@@ -1707,7 +1886,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 		if err != nil {
-			nlog.Core().Warn(fmt.Sprintf("user delta remove failed: %v, restarting kernel", err))
+			s.logger().Warn(fmt.Sprintf("user delta remove failed: %v, restarting kernel", err))
 			if !s.rebuildUsers(filtered) {
 				s.pullViaAPIWithOptions(ctx, true)
 				return
@@ -1721,7 +1900,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		}
 
 	default:
-		nlog.Core().Warn(fmt.Sprintf("unknown user delta action: %s", action))
+		s.logger().Warn(fmt.Sprintf("unknown user delta action: %s", action))
 	}
 }
 
@@ -1758,7 +1937,13 @@ func (s *Service) safeUsersForRestart() []model.UserSpec {
 
 func (s *Service) applyConfigWithUsers(users []model.UserSpec) kernelApplyResult {
 	if len(users) == 0 {
-		s.stopKernel()
+		if s.kernel.IsRunning() {
+			s.stopKernel()
+		}
+		if s.lastConfig != nil {
+			s.level.stage(s.lastConfig.KernelLogLevel)
+		}
+		s.level.effective = ""
 		s.appliedState.Users = nil
 		return kernelApplyResult{applied: true}
 	}
@@ -1784,7 +1969,7 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 
 	traffic, aliveIPs, connCount, err := s.kernel.GetUserTraffic(ctx)
 	if err != nil {
-		nlog.Core().Debug("get user traffic failed", "error", err)
+		s.logger().Debug("get user traffic failed", "error", err)
 		return
 	}
 
@@ -1795,7 +1980,7 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 		if s.nodeLog != nil {
 			s.nodeLog.Debug(fmt.Sprintf("tracker: %d conns, %d users online", connCount, len(traffic)))
 		} else {
-			nlog.TrackerStats(connCount, len(traffic))
+			s.logger().Debug(fmt.Sprintf("tracker: %d conns, %d users online", connCount, len(traffic)))
 		}
 	}
 }
@@ -1810,13 +1995,13 @@ func (s *Service) pushReportAsync() {
 		select {
 		case <-s.reportDone:
 		default:
-			nlog.Core().Debug("push already in progress, skipping")
+			s.logger().Debug("push already in progress, skipping")
 			return
 		}
 	}
 	if s.pushBackoff.shouldSkip() {
 		s.startTrafficReport() // telemetry backoff does not delay an outstanding receipt
-		nlog.Core().Debug("skipping report due to backoff")
+		s.logger().Debug("skipping report due to backoff")
 		return
 	}
 	s.startReport()
@@ -1851,12 +2036,13 @@ func (s *Service) startTrafficReport() bool {
 	}
 	done := make(chan struct{})
 	s.batchDone = done
+	logger := s.logger().Snapshot()
 	go func() {
 		defer close(done)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := spool.report(ctx, client, s.tracker, freeze); err != nil {
-			nlog.Core().Warn("traffic batch report pending", "error", err)
+			logger.Warn("traffic batch report pending", "error", err)
 		}
 		if stats, err := spool.status(); err == nil {
 			s.batchStats.Store(stats)
@@ -1878,10 +2064,11 @@ func (s *Service) startReport() {
 
 	done := make(chan struct{})
 	s.reportDone = done
+	logger := s.logger().Snapshot()
 	go func() {
 		defer close(done)
 		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-			nlog.Core().Warn("failed to push report", "error", err)
+			logger.Warn("failed to push report", "error", err)
 			if len(traffic) > 0 {
 				s.tracker.RestoreTraffic(traffic)
 			}
@@ -1889,7 +2076,7 @@ func (s *Service) startReport() {
 			return
 		}
 		s.pushBackoff.onSuccess()
-		nlog.ReportPushed(len(traffic), len(online))
+		logger.Info(fmt.Sprintf("report pushed: %d users, %d online", len(traffic), len(online)))
 	}()
 }
 
@@ -1902,7 +2089,7 @@ func (s *Service) pushReportSync(timeout time.Duration) {
 	// A slow prior HTTP request may outlive the process shutdown grace. Save sampled bytes first.
 	if _, spool, freeze := s.trafficReporter(); freeze && s.tracker.HasTraffic() {
 		if err := spool.checkpoint(s.tracker); err != nil {
-			nlog.Core().Warn("traffic shutdown checkpoint incomplete", "error", err)
+			s.logger().Warn("traffic shutdown checkpoint incomplete", "error", err)
 		}
 	}
 	deadline := time.NewTimer(timeout)
@@ -1911,7 +2098,7 @@ func (s *Service) pushReportSync(timeout time.Duration) {
 		select {
 		case <-s.reportDone:
 		case <-deadline.C:
-			nlog.Core().Warn("timed out waiting for prior report at shutdown")
+			s.logger().Warn("timed out waiting for prior report at shutdown")
 			return
 		}
 	}
@@ -1919,7 +2106,7 @@ func (s *Service) pushReportSync(timeout time.Duration) {
 		select {
 		case <-s.batchDone:
 		case <-deadline.C:
-			nlog.Core().Warn("timed out waiting for prior traffic batch at shutdown")
+			s.logger().Warn("timed out waiting for prior traffic batch at shutdown")
 			return
 		}
 	}
@@ -1931,10 +2118,11 @@ func (s *Service) pushReportSync(timeout time.Duration) {
 		select {
 		case <-done:
 		case <-deadline.C:
-			nlog.Core().Warn("final report timed out at shutdown")
+			s.logger().Warn("final report timed out at shutdown")
 			return
 		}
 	}
+	s.logger().Info("final report completed")
 }
 
 // buildMetrics aggregates node-level metrics to be reported to the panel.
@@ -2076,7 +2264,7 @@ func (s *Service) reportDevices() {
 	s.clearActivityIfStopped()
 	devices := s.tracker.FlushAliveIPs()
 	s.sink.ReportDevices(s.wsClient, devices)
-	nlog.Core().Debug("device snapshot sent", "users", len(devices))
+	s.logger().Debug("device snapshot sent", "users", len(devices))
 }
 
 // ─── Runtime validation ─────────────────────────────────────────────────

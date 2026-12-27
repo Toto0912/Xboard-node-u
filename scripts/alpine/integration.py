@@ -399,13 +399,19 @@ try:
 
     # A binary that passes -v but dies on startup exercises transactional rollback.
     fake = Path("/tmp/bad-node")
-    fake.write_text('#!/bin/sh\nif [ "${1:-}" = -v ]; then echo "xboard-node broken-test"; exit 0; fi\nexit 42\n')
+    fake.write_text('''#!/bin/sh
+case "$1" in
+    -v|-check-local-files|--cleanup-port-hopping) exec /release/xboard-node-linux-amd64 "$@" ;;
+    *) : >/tmp/candidate-start-attempted; exit 42 ;;
+esac
+''')
     fake.chmod(0o755)
     Path("/tmp/fake.sha256").write_text(digest(fake) + "  xboard-node-linux-amd64\n" + digest('/release/xbctl-linux-amd64') + "  xbctl-linux-amd64\n")
     before_cfg = CONFIG.read_bytes()
     before_hash = digest(BIN)
     before_creds = creds.read_bytes()
     run("xbctl", "upgrade", "--binary", str(fake), "--xbctl-binary", "/release/xbctl-linux-amd64", "--checksums", "/tmp/fake.sha256", ok=False)
+    assert Path("/tmp/candidate-start-attempted").exists()
     assert CONFIG.read_bytes() == before_cfg and digest(BIN) == before_hash
     assert creds.read_bytes() == before_creds
     assert Path("/etc/runlevels/default/xboard-node").is_symlink()

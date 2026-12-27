@@ -6,7 +6,7 @@
 
 ## Sing-box 原生格式
 
-**Naive 出站需要单独的构建选项。** v2.5.0 的默认发布构建未启用 `with_naive_outbound`。若使用自行编译的节点，请按实际构建选项配置出站。[独立运行指南](docs/STANDALONE.md) 中的 Naive 示例用于接收客户端连接，不依赖此出站选项。
+**Naive 出站需要单独的构建选项。** 默认发布构建未启用 `with_naive_outbound`。若使用自行编译的节点，请按实际构建选项配置出站。[独立运行指南](docs/STANDALONE.md) 中的 Naive 示例用于接收客户端连接，不依赖此出站选项。
 
 服务端实际使用 Sing-box 时，可以直接使用官方原生结构，不必套 `protocol/settings`：
 

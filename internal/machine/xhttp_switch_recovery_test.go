@@ -41,7 +41,8 @@ func TestKernelSwitchPollStillRevokesUsersIfXHTTPIsInvalid(t *testing.T) {
 }
 
 func TestKernelSwitchBindFailureRecoversAndRetries(t *testing.T) {
-	f := newSwitchBoundaryNode(t, false, 3600)
+	f := newSwitchBoundaryNode(t, false, 3600, func(o *Orchestrator) { attachMachineHistory(t, o) })
+	initial := f.first.scope.Identity()
 	free := switchTestListen(t)
 	dest := free.Addr().String()
 	port := free.Addr().(*net.TCPAddr).Port
@@ -80,6 +81,11 @@ func TestKernelSwitchBindFailureRecoversAndRetries(t *testing.T) {
 	recovery := f.nodes[7]
 	switchTestWait(t, "recovered sing-box listener", func() bool { return switchListenerOpen(f.addr) })
 	f.waitReady(t, recovery)
+	restored := recovery.scope.Identity()
+	if restored.BindingID != initial.BindingID || restored.Kernel != "singbox" || restored.Generation != initial.Generation+2 || restored.Phase != "active" {
+		t.Fatal("recovered identity", initial, restored)
+	}
+	t.Logf("F3-08 machine bind rejection: initial=%d candidate=%d restored=%d listener_confirmed=true", initial.Generation, initial.Generation+1, restored.Generation)
 	if recovery == candidate || recovery == f.first {
 		t.Fatal("old descriptor was not restored by a fresh service")
 	}
@@ -108,10 +114,17 @@ func TestKernelSwitchBindFailureRecoversAndRetries(t *testing.T) {
 	if switchListenerOpen(f.addr) || switchListenerOpen(dest) {
 		t.Fatal("a listener was started with an empty authoritative user list")
 	}
+	if waiting := f.nodes[7].scope.Identity(); waiting.Kernel != "" || waiting.Phase == "active" {
+		t.Fatal("no-user child marked running", waiting)
+	}
 	// An explicit new grant starts the same child on the recovered port.
 	f.onWSEvent(panel.WSEvent{NodeID: 7, Type: panel.WSEventSyncUsers,
 		Users: []panel.User{{ID: 2, UUID: "22222222-2222-2222-2222-222222222222"}}})
 	switchTestWait(t, "new grant to open recovered XHTTP port", func() bool { return switchListenerOpen(dest) })
+	switchTestWait(t, "publish actual recovery generation", func() bool {
+		active := f.nodes[7].scope.Identity()
+		return active.Kernel == "xray" && active.Phase == "active" && active.BindingID == initial.BindingID && active.Generation == restored.Generation+1
+	})
 	if switchListenerOpen(f.addr) {
 		t.Fatal("previous TCP port reopened after the switch")
 	}

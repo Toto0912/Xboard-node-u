@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -20,8 +22,10 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/machine"
 	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/cedar2025/xboard-node/internal/porthopping"
 	"github.com/cedar2025/xboard-node/internal/service"
+	"github.com/cedar2025/xboard-node/internal/upgradecheck"
 	C "github.com/sagernet/sing-box/constant"
 	xcore "github.com/xtls/xray-core/core"
 )
@@ -37,9 +41,20 @@ func main() {
 	cleanupRedirects := flag.Bool("cleanup-port-hopping", false, "clean port redirects owned by stopped xboard-node processes")
 	requireStopped := flag.Bool("require-stopped", false, "with cleanup-port-hopping, refuse uninstall while an owner is running")
 	checkFiles := flag.Bool("check-local-files", false, "validate binding file settings from standard input and exit")
+	preview := flag.Bool("check-config", false, "check local deployment inputs without starting nodes")
+	summary := flag.Bool("upgrade-summary", false, "only emit a safe local validation summary")
 	flag.Parse()
+	if *preview || (*checkFiles && *summary) {
+		// File loaders may log local paths and top-level keys. Only emit
+		// the explicit allowlisted diagnostics in an upgrade preview.
+		nlog.Init(io.Discard, slog.LevelError, false)
+	}
 	if *checkFiles {
-		if err := checkLocalFiles(os.Stdin); err != nil {
+		check := checkLocalFiles
+		if *summary {
+			check = checkUpgradeInputs
+		}
+		if err := check(os.Stdin); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -64,6 +79,15 @@ func main() {
 		os.Exit(0)
 	}
 
+	if *preview {
+		if err := checkConfig(*configPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("Local input checks complete. Panel rules and effective node states require startup verification.")
+		return
+	}
+	panel.SetAgentVersion(version)
 	rootCfg, err := config.LoadRoot(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
@@ -79,22 +103,19 @@ func main() {
 		fmt.Println("No node bindings configured.")
 		return
 	}
-	config.InitLogger(instances[0].Log)
-	if notice := rootCfg.HealthPortNotice(); notice != "" {
-		nlog.Core().Warn(notice)
-	}
-	if err := porthopping.CleanupStale(); err != nil {
-		nlog.Core().Warn("could not recover stale HY2 redirects", "error", err)
-	}
-
-	// Apply runtime memory tuning before anything else allocates.
-	applyRuntimeConfig(instances[0].Runtime)
-
 	runWithReload(rootCfg, *configPath)
 }
 
 // runWithReload restarts all node services when the config file changes.
 func runWithReload(initialRoot *config.RootConfig, configPath string) {
+	if code := serve(initialRoot, configPath); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func serve(initialRoot *config.RootConfig, configPath string) int {
+	startup := (upgradecheck.Store{Dir: upgradecheck.Directory}).Attach(configPath, version)
+	defer startup.Close()
 	type machineIdentity struct {
 		panel string
 		id    int
@@ -110,11 +131,14 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 	var machines sync.Map
 	var healthSrv *http.Server
 	var healthPort int
-	switchHealth := func(port int) error {
+	switchHealth := func(port int, beforeCommit func() error) error {
 		if healthPort == port {
-			return nil
+			return beforeCommit()
 		}
 		if port <= 0 {
+			if err := beforeCommit(); err != nil {
+				return err
+			}
 			if healthSrv != nil {
 				_ = healthSrv.Close()
 			}
@@ -124,6 +148,10 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		}
 		ln, err := listenHealth(fmt.Sprintf(":%d", port))
 		if err != nil {
+			return err
+		}
+		if err := beforeCommit(); err != nil {
+			_ = ln.Close()
 			return err
 		}
 		mux := http.NewServeMux()
@@ -165,14 +193,39 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 	initialInstances, err := initialRoot.NormalizeInstances()
 	if err != nil {
 		nlog.Core().Error("failed to normalize initial config", "error", err)
-		os.Exit(1)
+		return 1
 	}
 	if len(initialInstances) == 0 {
-		return
+		return 0
 	}
-	if err := switchHealth(initialRoot.ProcessHealthPort()); err != nil {
+	logs, err := startLogs(initialRoot, initialInstances, configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "logging configuration rejected:", err)
+		return 1
+	}
+	defer logs.close()
+	if notice := initialRoot.HealthPortNotice(); notice != "" {
+		nlog.Core().Warn(notice)
+	}
+	if err := porthopping.CleanupStale(); err != nil {
+		nlog.Core().Warn("could not recover stale HY2 redirects", "error", err)
+	}
+
+	// Apply runtime memory tuning before anything else allocates.
+	applyRuntimeConfig(initialInstances[0].Runtime)
+
+	switchConfig := func(root *config.RootConfig, port int) error {
+		return switchHealth(port, func() error {
+			items, err := root.NormalizeInstances()
+			if err != nil {
+				return errReloadConfig
+			}
+			return logs.configure(root, items)
+		})
+	}
+	if err := switchHealth(initialRoot.ProcessHealthPort(), func() error { return nil }); err != nil {
 		nlog.Core().Error("failed to open initial health listener", "error", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() {
 		if healthSrv != nil {
@@ -208,12 +261,15 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		}
 	}()
 	type reloadCandidate struct {
-		root       *config.RootConfig
-		healthPort int
+		historyBoundary uint64
+		root            *config.RootConfig
+		healthPort      int
 	}
 	reloadCh := make(chan reloadCandidate, 1)
 
 	watcher, err := config.WatchConfigRoot(processCtx, configPath, func(newCfg *config.RootConfig) {
+		boundary := logs.history.HistoryBoundary()
+		nlog.Core().Info("config parsed, pending runtime validation")
 		candidate, err := newCfg.NormalizeInstances()
 		if err == nil {
 			inventory := map[string]config.MachineRuntime{}
@@ -276,7 +332,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		default:
 		}
 		select {
-		case reloadCh <- reloadCandidate{newCfg, port}:
+		case reloadCh <- reloadCandidate{historyBoundary: boundary, root: newCfg, healthPort: port}:
 		case <-processCtx.Done():
 		}
 	})
@@ -291,12 +347,14 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		ctx, cancel := context.WithCancel(processCtx)
 		instances, err := root.NormalizeInstances()
 		if err != nil {
+			cancel()
 			nlog.Core().Error("failed to normalize config", "error", err)
-			os.Exit(1)
+			return 1
 		}
 		if err := config.ValidateStartupLayout(instances); err != nil {
+			cancel()
 			nlog.Core().Error("startup layout validation failed", "error", err)
-			os.Exit(1)
+			return 1
 		}
 
 		var firstErr error
@@ -309,25 +367,32 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		}
 		doneCh := make(chan struct{})
 		var wg sync.WaitGroup
-		for _, instanceCfg := range instances {
+		checks := startup.Reset(instances)
+		parents := logs.history.Reconcile(instances)
+		for index, instanceCfg := range instances {
+			check := checks[index]
+			scope := parents[index]
+			logger := nlog.Core().ForScope(scope, scope.Identity)
 			instanceCfg := instanceCfg
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				if instanceCfg.IsMachineMode() {
-					nlog.Core().Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
+					logger.Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
 					orch := machine.New(instanceCfg)
+					orch.SetLogScope(scope)
+					orch.SetStartup(check)
 					key := identity(instanceCfg)
 					machines.Store(key, activeMachine{instanceCfg.MachineRuntimeKey(), config.NeedsMachineRuntime(instanceCfg), orch})
 					defer machines.Delete(key)
 					if err := orch.Run(ctx); err != nil {
-						nlog.Core().Error("machine instance exited with error", "instance", instanceCfg.InstanceID, "error", err)
+						logger.Error("machine instance exited with error", "instance", instanceCfg.InstanceID, "error", err)
 						stopWithError(err)
 					}
 					return
 				}
 				nodes := instanceCfg.ExpandNodes()
-				nlog.Core().Info("starting node instance", "instance", instanceCfg.InstanceID, "nodes", len(nodes), "panel_url", instanceCfg.Panel.URL)
+				logger.Info("starting node instance", "instance", instanceCfg.InstanceID, "nodes", len(nodes), "panel_url", instanceCfg.Panel.URL)
 				var instanceWG sync.WaitGroup
 				for idx, nodeCfg := range nodes {
 					nodeCfg := nodeCfg
@@ -346,8 +411,11 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 							}
 						}
 						svc := service.New(nodeCfg)
+						child := scope.Child(nodeCfg.Panel.NodeID)
+						svc.SetLogScope(child)
+						svc.SetStartup(check.Start(nodeCfg.Panel.NodeID))
 						if err := svc.Run(ctx); err != nil {
-							nlog.Core().Error("node service exited with error", "instance", nodeCfg.InstanceID, "node_id", nodeCfg.Panel.NodeID, "error", err)
+							nlog.Core().ForScope(child, child.Identity).Error("node service exited with error", "instance", nodeCfg.InstanceID, "node_id", nodeCfg.Panel.NodeID, "error", err)
 							stopWithError(err)
 						}
 					}(idx)
@@ -358,24 +426,33 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		go func() { wg.Wait(); close(doneCh) }()
 
 		var newRoot *config.RootConfig
+		var historyBoundary uint64
 	waitForChange:
 		for {
 			select {
 			case candidate := <-reloadCh:
-				if err := switchHealth(candidate.healthPort); err != nil {
-					nlog.Core().Warn("invalid reload health listener, keeping running services", "error", err)
+				if err := switchConfig(candidate.root, candidate.healthPort); err != nil {
+					nlog.Core().Warn(reloadRejection(err), "error", err)
 					continue
 				}
 				newRoot = candidate.root
+				historyBoundary = candidate.historyBoundary
+				startup.Reset(nil) // Invalidate the outgoing generation before stopping its children.
 				nlog.Core().Info("config changed, restarting all services...")
 				cancel()
 				<-doneCh
+				if processCtx.Err() != nil {
+					break waitForChange
+				}
+				logs.outputs.Publish()
 				select {
 				case latest := <-reloadCh:
-					if err := switchHealth(latest.healthPort); err == nil {
+					if err := switchConfig(latest.root, latest.healthPort); err == nil {
+						logs.outputs.Publish()
 						newRoot = latest.root
+						historyBoundary = latest.historyBoundary
 					} else {
-						nlog.Core().Warn("invalid reload health listener", "error", err)
+						nlog.Core().Warn(reloadRejection(err), "error", err)
 					}
 				default:
 				}
@@ -387,30 +464,33 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 
 		if processCtx.Err() != nil {
 			nlog.Core().Info("stopped")
-			return
+			return 0
 		}
 		if newRoot == nil {
 			if firstErr != nil {
-				os.Exit(1)
+				return 1
 			}
 			nlog.Core().Info("stopped")
-			return
+			return 0
 		}
 
 		newInstances, err := newRoot.NormalizeInstances()
 		if err != nil {
 			nlog.Core().Error("failed to normalize reloaded config", "error", err)
-			os.Exit(1)
+			return 1
 		}
 		if len(newInstances) == 0 {
+			logs.history.ConfigureSince(newRoot.LogHistory, historyBoundary)
+			logs.history.Reconcile(nil)
 			nlog.Core().Info("all node bindings removed")
-			return
+			return 0
 		}
-		config.InitLogger(newInstances[0].Log)
+		logs.history.ConfigureSince(newRoot.LogHistory, historyBoundary)
 		applyRuntimeConfig(newInstances[0].Runtime)
 		root = newRoot
-		nlog.Core().Info("reload complete, services restarting with new config")
+		nlog.Core().Info("runtime config reload complete, services restarting")
 	}
+	return 0
 }
 
 // Keep the health endpoint on ordinary TCP, matching the embedded Xray default.

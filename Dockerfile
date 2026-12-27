@@ -20,7 +20,7 @@ COPY . .
 
 ARG TARGETOS=linux
 ARG TARGETARCH
-ARG NODE_TAGS="with_quic with_utls with_wireguard with_clash_api"
+ARG NODE_TAGS="with_quic with_utls with_wireguard with_clash_api http2legacy"
 RUN --mount=type=cache,target=/go/pkg/mod go run ./scripts/verify-prepared -packages "$NODE_TAGS" -os "$TARGETOS" -arch "$TARGETARCH"
 
 RUN --mount=type=cache,target=/go/pkg/mod CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags "-s -w \
@@ -44,6 +44,7 @@ WORKDIR /etc/xboard-node
 # Config can be provided via file mount OR environment variables.
 # Env var mode (no config file needed):
 #   docker run -d --network=host \
+#     --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
 #     -e apiHost=https://panel.example.com \
 #     -e apiKey=YOUR_TOKEN \
 #     -e nodeID=1 \

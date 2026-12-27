@@ -13,6 +13,7 @@ import (
 )
 
 type PanelControlPlane struct {
+	appLog *nlog.NodeLog
 	cfg    config.PanelConfig
 	wsCfg  config.WSConfig
 	kcfg   config.KernelConfig
@@ -53,7 +54,7 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 		return bootstrap, nil
 	}
 
-	nlog.Core().Info("websocket disabled, using REST API")
+	nlog.Use(p.appLog).Info("websocket disabled, using REST API")
 	configSnapshot, cfgETag, err := p.client.GetConfigContext(ctx)
 	if err != nil {
 		return Bootstrap{}, fmt.Errorf("initial config fetch: %w", err)
@@ -170,7 +171,7 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 		func(event panel.WSEvent) {
 			translated, err := TranslateWSEvent(event, p.kcfg)
 			if err != nil {
-				nlog.Core().Warn("invalid ws event config", "type", event.Type, "error", err)
+				nlog.Use(p.appLog).Warn("invalid ws event config", "type", event.Type, "error", err)
 				if event.Type != panel.WSEventSyncConfig {
 					return
 				}
@@ -185,7 +186,7 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 			select {
 			case events <- translated:
 			default:
-				nlog.Core().Warn("ws event channel full, dropping event", "type", translated.Type)
+				nlog.Use(p.appLog).Warn("ws event channel full, dropping event", "type", translated.Type)
 				statuses.Publish(StatusChange{Connected: true, NeedsResync: true})
 			}
 		},
@@ -194,6 +195,7 @@ func (p *PanelControlPlane) newPushClient(metricsFn func() map[string]interface{
 		},
 		metricsFn,
 	)
+	inner.SetLogger(p.appLog)
 	return &panelPushClient{inner: inner, endpoint: wsURL}
 }
 
@@ -225,4 +227,12 @@ func (p *panelPushClient) Run(ctx context.Context) { p.inner.Run(ctx) }
 func (p *panelPushClient) IsConnected() bool       { return p.inner.IsConnected() }
 func (p *panelPushClient) SendDeviceReport(devices map[int][]string) {
 	p.inner.SendDeviceReport(devices)
+}
+
+// SetLogger binds application events before the component starts.
+func (p *PanelControlPlane) SetLogger(logger *nlog.NodeLog) {
+	p.appLog = logger
+	if p.client != nil {
+		p.client.SetLogger(logger)
+	}
 }

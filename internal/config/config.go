@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"github.com/cedar2025/xboard-node/internal/logpolicy"
 	"io"
 	"log/slog"
 	"net/url"
@@ -20,15 +21,16 @@ import (
 )
 
 type Config struct {
-	InstanceID   string        `yaml:"-"`
-	ConfiguredID string        `yaml:"id,omitempty"`
-	Panel        PanelConfig   `yaml:"panel"`
-	Node         NodeConfig    `yaml:"node"`
-	Kernel       KernelConfig  `yaml:"kernel"`
-	Cert         CertConfig    `yaml:"cert"`
-	Log          LogConfig     `yaml:"log"`
-	Runtime      RuntimeConfig `yaml:"runtime"`
-	WS           WSConfig      `yaml:"ws"`
+	BindingRevision string        `yaml:"binding_revision,omitempty" json:"-"`
+	InstanceID      string        `yaml:"-"`
+	ConfiguredID    string        `yaml:"id,omitempty"`
+	Panel           PanelConfig   `yaml:"panel"`
+	Node            NodeConfig    `yaml:"node"`
+	Kernel          KernelConfig  `yaml:"kernel"`
+	Cert            CertConfig    `yaml:"cert"`
+	Log             LogConfig     `yaml:"log"`
+	Runtime         RuntimeConfig `yaml:"runtime"`
+	WS              WSConfig      `yaml:"ws"`
 	// Standalone enables a local-only node that never contacts the panel.
 	Standalone *StandaloneConfig `yaml:"standalone,omitempty"`
 	// HealthPort enables a lightweight HTTP health-check endpoint on the
@@ -218,12 +220,18 @@ func DefaultInstanceDir(baseDir, id string, count int) string {
 }
 
 type RootConfig struct {
-	Instances        []Config `yaml:"instances,omitempty"`
-	HasTopHealthPort bool     `yaml:"-" json:"-"`
+	LogHistory       logpolicy.History  `yaml:"log_history,omitempty"`
+	LogFileRotation  logpolicy.Rotation `yaml:"log_file_rotation,omitempty"`
+	Instances        []Config           `yaml:"instances,omitempty"`
+	HasTopHealthPort bool               `yaml:"-" json:"-"`
 	Config           `yaml:",inline"`
 }
 
 func (rc *RootConfig) UnmarshalYAML(value *yaml.Node) error {
+	history, rotation, err := logpolicy.Decode(value)
+	if err != nil {
+		return err
+	}
 	type raw RootConfig
 	if err := value.Decode((*raw)(rc)); err != nil {
 		return err
@@ -235,6 +243,7 @@ func (rc *RootConfig) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	rc.HasTopHealthPort = present.Port != nil
+	rc.LogHistory, rc.LogFileRotation = history, rotation
 	return nil
 }
 
@@ -245,6 +254,7 @@ func LoadRoot(path string) (*RootConfig, error) {
 // LoadRootFrom validates staged YAML using the path where the service will read it.
 func LoadRootFrom(path, installedPath string) (*RootConfig, error) {
 	rc := &RootConfig{}
+	rc.LogHistory, rc.LogFileRotation = logpolicy.Defaults()
 
 	data, err := os.ReadFile(path)
 	if err == nil {
@@ -401,6 +411,13 @@ func configBaseDir(configPath string) string {
 }
 
 func (rc *RootConfig) validateRoot() error {
+	if rc.Instances != nil && rc.Config.Kernel.LogLevel != "" {
+		level, err := LocalLogLevel(rc.Config.Kernel.LogLevel)
+		if err != nil {
+			return err
+		}
+		rc.Config.Kernel.LogLevel = level
+	}
 	port := rc.ProcessHealthPort()
 	if port < 0 || port > 65535 {
 		return fmt.Errorf("invalid health_port %d", port)
@@ -457,11 +474,12 @@ func (rc *RootConfig) NormalizeInstances() ([]*Config, error) {
 // overrides. If the config file does not exist, a config is built entirely from
 // environment variables (useful for Docker deployment with -e flags).
 func Load(path string) (*Config, error) {
-	cfg := &Config{}
+	var root RootConfig
+	cfg := &root.Config
 
 	data, err := os.ReadFile(path)
 	if err == nil {
-		if err := yaml.Unmarshal(data, cfg); err != nil {
+		if err := yaml.Unmarshal(data, &root); err != nil {
 			return nil, fmt.Errorf("parse config: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
@@ -862,6 +880,21 @@ func normalizeBaseURL(raw string) (string, string, error) {
 }
 
 func (c *Config) validate() error {
+	level, err := LocalLogLevel(c.Kernel.LogLevel)
+	if err != nil {
+		return err
+	}
+	c.Kernel.LogLevel = level
+	for i, n := range c.Nodes {
+		if n.Kernel == nil || n.Kernel.LogLevel == "" {
+			continue
+		}
+		level, err := LocalLogLevel(n.Kernel.LogLevel)
+		if err != nil {
+			return fmt.Errorf("nodes[%d]: %w", i, err)
+		}
+		n.Kernel.LogLevel = level
+	}
 	if c.IsStandalone() {
 		if c.Machine != nil || c.Panel.NodeID > 0 {
 			return fmt.Errorf("standalone mode and machine or panel node identity are mutually exclusive")
@@ -1030,7 +1063,7 @@ func (c *Config) ExpandMachineNode(nodeID int, nodeType string) *Config {
 	return &nodeCfg
 }
 
-func InitLogger(cfg LogConfig) {
+func LogLevel(cfg LogConfig) slog.Level {
 	var minLevel slog.Level
 	switch cfg.Level {
 	case "debug":
@@ -1043,6 +1076,11 @@ func InitLogger(cfg LogConfig) {
 		minLevel = slog.LevelInfo
 	}
 
+	return minLevel
+}
+
+func InitLogger(cfg LogConfig) {
+	minLevel := LogLevel(cfg)
 	var w io.Writer
 	var owned *os.File
 	useColor := false

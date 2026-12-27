@@ -25,15 +25,15 @@ var (
 	sagerNetGeoSiteRuleSetBaseURL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/"
 )
 
-func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
-	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
+func (owner configBuilder) buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	custom, err := kernel.LoadCustomConfigFor(kcfg.CustomConfig, owner.logger)
 	if err != nil {
-		nlog.Core().Error("failed to load custom sing-box config", "error", err)
+		nlog.Use(owner.logger).Error("failed to load custom sing-box config", "error", err)
 	}
-	return buildWithCustom(kcfg, nc, users, tc, custom)
+	return owner.buildWithCustom(kcfg, nc, users, tc, custom)
 }
 
-func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
+func (owner configBuilder) buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -68,7 +68,7 @@ func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 		"outbounds": outbounds,
 	}
 
-	inbound := buildInbound(nc, users, tc)
+	inbound := owner.buildInbound(nc, users, tc)
 	if inbound != nil {
 		cfg["inbounds"] = []M{inbound}
 	}
@@ -76,7 +76,7 @@ func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model
 	// Merge panel routes and static config routes
 	customRoute, _ := custom["route"].(M)
 	customTags := ruleSetTags(kernel.MergeAppendList(nil, customRoute["rule_set"]))
-	routeCfg := buildRoutes(nc.Routes, nc.CustomRouteRules, kernel.MergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), customTags)
+	routeCfg := owner.buildRoutes(nc.Routes, nc.CustomRouteRules, kernel.MergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), customTags)
 	cfg["route"] = routeCfg
 
 	mergeCustomSingbox(cfg, custom)
@@ -243,7 +243,7 @@ func parseGeoRuleSet(item string) (tag, url string, isGeo, valid bool) {
 	return tag, baseURL + tag + ".srs", true, true
 }
 
-func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, customTags map[string]bool) M {
+func (owner configBuilder) buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, customTags map[string]bool) M {
 	var rules []M
 	collector := newGeoRuleSetCollector()
 	collector.customTags = customTags
@@ -287,7 +287,7 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 	)
 
 	for _, pr := range panelRoutes {
-		rules = append(rules, compilePanelRouteRule(pr, collector)...)
+		rules = append(rules, owner.compilePanelRouteRule(pr, collector)...)
 	}
 
 	route := M{
@@ -300,7 +300,7 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 	return route
 }
 
-func compilePanelRouteRule(pr model.RouteRule, collector *geoRuleSetCollector) []M {
+func (owner configBuilder) compilePanelRouteRule(pr model.RouteRule, collector *geoRuleSetCollector) []M {
 	if len(pr.Match) == 0 {
 		return nil
 	}
@@ -315,7 +315,7 @@ func compilePanelRouteRule(pr model.RouteRule, collector *geoRuleSetCollector) [
 		}
 		if tag, url, isGeo, valid := parseGeoRuleSet(item); isGeo {
 			if !valid {
-				nlog.Core().Warn("ignoring invalid geo rule-set match", "match", item)
+				nlog.Use(owner.logger).Warn("ignoring invalid geo rule-set match", "match", item)
 				continue
 			}
 			if tag == "geoip-private" && (collector == nil || !collector.customTags[tag]) {
@@ -583,7 +583,7 @@ func mergeRuleSets(existing, custom []M) []M {
 	return append(out, custom...)
 }
 
-func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	// Account order is not part of the inbound configuration.
 	byID := func(a, b model.UserSpec) int { return cmp.Compare(a.ID, b.ID) }
 	if !slices.IsSortedFunc(users, byID) {
@@ -601,30 +601,30 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 
 	switch nc.Protocol {
 	case "shadowsocks":
-		return buildShadowsocks(base, nc, users)
+		return owner.buildShadowsocks(base, nc, users)
 	case "vmess":
-		return buildVMess(base, nc, users, tc)
+		return owner.buildVMess(base, nc, users, tc)
 	case "vless":
-		return buildVLESS(base, nc, users, tc)
+		return owner.buildVLESS(base, nc, users, tc)
 	case "trojan":
-		return buildTrojan(base, nc, users, tc)
+		return owner.buildTrojan(base, nc, users, tc)
 	case "hysteria2":
 		canonical := *nc
 		canonical.Protocol, canonical.Version = "hysteria", 2
 		base["tag"] = "hysteria-in"
-		return buildHysteria(base, &canonical, users, tc)
+		return owner.buildHysteria(base, &canonical, users, tc)
 	case "hysteria":
-		return buildHysteria(base, nc, users, tc)
+		return owner.buildHysteria(base, nc, users, tc)
 	case "tuic":
-		return buildTUIC(base, nc, users, tc)
+		return owner.buildTUIC(base, nc, users, tc)
 	case "anytls":
-		return buildAnyTLS(base, nc, users, tc)
+		return owner.buildAnyTLS(base, nc, users, tc)
 	case "naive":
-		return buildNaive(base, nc, users, tc)
+		return owner.buildNaive(base, nc, users, tc)
 	case "socks":
 		return buildSocks(base, users)
 	case "http":
-		return buildHTTP(base, nc, users, tc)
+		return owner.buildHTTP(base, nc, users, tc)
 	case "mieru":
 		return buildMieru(base, nc, users)
 	default:
@@ -663,7 +663,7 @@ var ss2022Methods = map[string]ss2022Config{
 	"2022-blake3-chacha20-poly1305": {"2022-blake3-chacha20-poly1305", 32},
 }
 
-func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
+func (owner configBuilder) buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	base["type"] = "shadowsocks"
 	base["method"] = nc.Cipher
 
@@ -698,13 +698,13 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	base["users"] = userList
 
 	if nc.Plugin != "" {
-		nlog.Core().Warn("sing-box shadowsocks inbound does not support plugin, ignoring", "plugin", nc.Plugin)
+		nlog.Use(owner.logger).Warn("sing-box shadowsocks inbound does not support plugin, ignoring", "plugin", nc.Plugin)
 	}
 
 	return base
 }
 
-func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base["type"] = "vmess"
 
 	userList := make([]M, 0, len(users))
@@ -721,7 +721,7 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
-		if tls := buildTLSConfig(nc, tc); tls != nil {
+		if tls := owner.buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
 		}
 	}
@@ -729,9 +729,9 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	return base
 }
 
-func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	if nc.Decryption != "" && nc.Decryption != "none" {
-		nlog.Core().Warn("sing-box does not support VLESS encryption (decryption), use xray kernel for this feature")
+		nlog.Use(owner.logger).Warn("sing-box does not support VLESS encryption (decryption), use xray kernel for this feature")
 	}
 
 	base["type"] = "vless"
@@ -753,7 +753,7 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
-		if tls := buildTLSConfig(nc, tc); tls != nil {
+		if tls := owner.buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
 		}
 	} else if nc.TLS == 2 {
@@ -763,7 +763,7 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	return base
 }
 
-func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base["type"] = "trojan"
 
 	userList := make([]M, len(users))
@@ -780,7 +780,7 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
-		if tls := buildTLSConfig(nc, tc); tls != nil {
+		if tls := owner.buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
 		}
 	} else if nc.TLS == 2 {
@@ -789,19 +789,19 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 
 	// If still no TLS/Reality but cert paths exist, enable TLS (panel may omit tls=1).
 	if _, ok := base["tls"]; !ok {
-		if tls := buildTLSConfig(nc, tc); tls != nil {
+		if tls := owner.buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
 		}
 	}
 
 	if base["tls"] == nil {
-		nlog.Core().Warn("trojan inbound has no TLS (no certificate paths and no Reality); sing-box may refuse to start until cert_mode provides cert/key or Reality is configured")
+		nlog.Use(owner.logger).Warn("trojan inbound has no TLS (no certificate paths and no Reality); sing-box may refuse to start until cert_mode provides cert/key or Reality is configured")
 	}
 
 	return base
 }
 
-func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	if nc.Version == 2 {
 		base["type"] = "hysteria2"
 		if nc.UpMbps > 0 {
@@ -851,9 +851,9 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 		}
 	}
 
-	tls := buildTLSConfig(nc, tc)
+	tls := owner.buildTLSConfig(nc, tc)
 	if tls == nil {
-		nlog.Core().Warn("hysteria requires TLS certificate files on disk; configure cert_mode (self, file, http, dns, or content). Sing-box will not start this inbound without tls.")
+		nlog.Use(owner.logger).Warn("hysteria requires TLS certificate files on disk; configure cert_mode (self, file, http, dns, or content). Sing-box will not start this inbound without tls.")
 		return base
 	}
 	// Hysteria/Hysteria2 uses QUIC and requires ALPN; default to h3 if not set.
@@ -864,7 +864,7 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 	return base
 }
 
-func buildTUIC(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildTUIC(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base["type"] = "tuic"
 
 	userList := make([]M, 0, len(users))
@@ -881,9 +881,9 @@ func buildTUIC(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 		base["congestion_control"] = nc.CongestionControl
 	}
 
-	tls := buildTLSConfig(nc, tc)
+	tls := owner.buildTLSConfig(nc, tc)
 	if tls == nil {
-		nlog.Core().Warn("tuic requires TLS certificate files on disk; configure cert_mode (self, file, http, dns, or content). Sing-box will not start this inbound without tls.")
+		nlog.Use(owner.logger).Warn("tuic requires TLS certificate files on disk; configure cert_mode (self, file, http, dns, or content). Sing-box will not start this inbound without tls.")
 		return base
 	}
 	// TUIC requires ALPN for QUIC negotiation; default to h3 if not set by panel.
@@ -894,7 +894,7 @@ func buildTUIC(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 	return base
 }
 
-func buildAnyTLS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildAnyTLS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base["type"] = "anytls"
 
 	userList := make([]M, 0, len(users))
@@ -910,15 +910,15 @@ func buildAnyTLS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 		base["padding_scheme"] = nc.PaddingScheme
 	}
 
-	if tls := buildTLSConfig(nc, tc); tls != nil {
+	if tls := owner.buildTLSConfig(nc, tc); tls != nil {
 		base["tls"] = tls
 	} else {
-		nlog.Core().Warn("anytls requires TLS certificate files on disk; configure cert_mode (self, file, http, dns, or content). Sing-box will not start this inbound without tls.")
+		nlog.Use(owner.logger).Warn("anytls requires TLS certificate files on disk; configure cert_mode (self, file, http, dns, or content). Sing-box will not start this inbound without tls.")
 	}
 	return base
 }
 
-func buildNaive(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildNaive(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base["type"] = "naive"
 
 	userList := make([]M, 0, len(users))
@@ -931,7 +931,7 @@ func buildNaive(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	base["users"] = userList
 
 	if nc.TLS == 1 {
-		if tls := buildTLSConfig(nc, tc); tls != nil {
+		if tls := owner.buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
 		}
 	}
@@ -952,7 +952,7 @@ func buildSocks(base M, users []model.UserSpec) M {
 	return base
 }
 
-func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	base["type"] = "http"
 
 	userList := make([]M, 0, len(users))
@@ -965,7 +965,7 @@ func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 	base["users"] = userList
 
 	if nc.TLS == 1 {
-		if tls := buildTLSConfig(nc, tc); tls != nil {
+		if tls := owner.buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
 		}
 	}
@@ -1009,7 +1009,7 @@ func copyTransportFields(transport M, params map[string]any, fields ...string) {
 
 // buildTLSConfig returns sing-box inbound TLS options when certificate material
 // is available. Returns nil if no TLS material is provided.
-func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
+func (owner configBuilder) buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
 	if !tc.HasCert() {
 		return nil
 	}
@@ -1032,7 +1032,7 @@ func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
 			t["alpn"] = alpn
 		}
 		// ECH server-side: only key/key_path needed for inbound
-		if ech := extractECHInbound(nc.TLSSettings); ech != nil {
+		if ech := owner.extractECHInbound(nc.TLSSettings); ech != nil {
 			t["ech"] = ech
 		}
 	}
@@ -1142,7 +1142,7 @@ func applyMultiplex(base M, nc *model.NodeSpec) {
 
 // extractECHInbound extracts ECH config for sing-box server (inbound).
 // sing-box InboundECHOptions needs: enabled, key (PEM array), key_path.
-func extractECHInbound(tlsSettings map[string]interface{}) M {
+func (owner configBuilder) extractECHInbound(tlsSettings map[string]interface{}) M {
 	echRaw, ok := tlsSettings["ech"]
 	if !ok {
 		return nil
@@ -1166,7 +1166,35 @@ func extractECHInbound(tlsSettings map[string]interface{}) M {
 		hasSource = true
 	}
 	if !hasSource {
-		nlog.Core().Warn("ECH enabled but no key or key_path provided")
+		nlog.Use(owner.logger).Warn("ECH enabled but no key or key_path provided")
 	}
 	return ech // let sing-box report a clear error if key is missing
+}
+
+// Configuration construction also emits warnings before a listener exists.
+// Preflight utilities without an owning service retain the process logger.
+type configBuilder struct{ logger *nlog.NodeLog }
+
+func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	return (configBuilder{}).buildConfig(kcfg, nc, users, tc)
+}
+
+func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	return (configBuilder{}).buildInbound(nc, users, tc)
+}
+
+func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any, customTags map[string]bool) M {
+	return (configBuilder{}).buildRoutes(panelRoutes, customRules, custom, customTags)
+}
+
+func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
+	return (configBuilder{}).buildTLSConfig(nc, tc)
+}
+
+func buildWithCustom(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, custom M) M {
+	return (configBuilder{}).buildWithCustom(kcfg, nc, users, tc, custom)
+}
+
+func extractECHInbound(tlsSettings map[string]interface{}) M {
+	return (configBuilder{}).extractECHInbound(tlsSettings)
 }

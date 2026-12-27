@@ -1,6 +1,20 @@
 # Xboard Node Configuration
 # Top-level settings are inherited by all instances. Instance overrides take precedence.
 
+# Process-wide policies. Keep these two mappings at the root, outside instances.
+# log_history:
+#   mode: "auto"        # auto for managed Linux services, on or off
+#   segment_mib: 16     # 1..64, total including active <= 256 MiB
+#   segments: 4         # 2..16
+#   retention_days: 7   # 1..30
+# log_file_rotation:
+#   mode: "auto"        # internal for new private files, external for existing rules
+#   file_mib: 10        # 1..64, total including active <= 256 MiB
+#   files: 3            # 2..16
+# The first instance selects the process-wide application log output and level.
+# Example new private file: /var/log/xboard-node/app/node-u.log
+# See docs/LOGGING.md for legacy files and Docker persistence.
+
 # ── Single node (simplest) ──
 # panel:
 #   url: "https://panel.example.com"
@@ -27,4 +41,4 @@
 #     kernel:
 #       config_dir: /etc/xboard-node/data/machine-2
 #     log:
-#       level: "debug"   # override for this instance only
+#       level: "debug"   # applied process-wide only if this instance is first
