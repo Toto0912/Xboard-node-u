@@ -2,7 +2,7 @@
 
 基于 [Xboard-Node](https://github.com/cedar2025/Xboard-Node) 的双内核节点后端，支持 Xboard 面板的机器模式、单节点模式，以及无面板独立运行。
 
-| 内核 | xboard-node-u v2.5.2 内置版本 |
+| 内核 | xboard-node-u v2.5.3 内置版本 |
 | --- | --- |
 | sing-box | 1.14.11（含 Xboard 兼容补丁） |
 | Xray-core | 26.11.9（含 Xboard 兼容补丁） |
@@ -21,6 +21,7 @@
 [v2.4 起的二次开发功能说明](docs/v2.4%20-%20lastest%20二次开发功能说明.md)\
 [v1.0 - v2.3 二次开发功能说明](docs/v1.0%20-%20v2.3%20二次开发功能说明.md)
 
+- [v2.5.3](docs/releases/v2.5.3.md) 修复 Xray VLESS TCP + Vision 下行漏计和限速失效、原生 `loopback` 出站重复计量的问题，提升构建可复现性。
 - [v2.5.2](docs/releases/v2.5.2.md) **[⚠️ 升级前必读](docs/UPGRADE-v2.5.2.md)**　升级至 sing-box 1.14.11，新增[节点版本上报](docs/v2.4%20-%20lastest%20二次开发功能说明.md#节点版本上报)（需搭配 Xboard-u v2.5.2），支持[按节点查看应用和双内核日志](docs/v2.4%20-%20lastest%20二次开发功能说明.md#按节点查看日志)。
 - [v2.5.0](docs/releases/v2.5.0.md) 升级至 sing-box 1.14.9，改进本地规则集监听、设备限制统计和多实例绑定，补充独立运行示例。
 - v2.4.2 新增带回执的流量批次上报、机器子节点切换 XHTTP 时自动改用 Xray，并加固授权热更新、升级校验、证书续签与 VLESS TCP 限速。
@@ -97,6 +98,8 @@ make build-prepared
 两种构建都会在编译前验证四个依赖的版本、补丁及完整源码树。也可运行 `make verify-prepared` 单独检查，已准备的源码包无需 Git 或联网即可校验。校验使用 Linux 检出的原始字节，请保留 LF 换行和符号链接。遇到旧目录或校验失败时，保留原目录，在新目录重新准备对应版本。
 
 Make 和 Docker 固定使用 `GOWORK=off GOFLAGS=-mod=readonly`，忽略外层工作区、vendor 和外部 Go 构建参数。编译节点前还会按目标平台和构建标签核对四个组件的实际包路径。离线构建需要预先缓存其他 Go 模块。单独运行 `make verify-prepared` 仅校验源码与锁定清单。
+
+如需比对同版二进制的 SHA-256，构建目录可以不同。请使用相同的 Go 补丁版本、目标平台和构建标签，固定 `CGO_ENABLED=0`、`VERSION`、`COMMIT`（完整提交 ID）、`BUILD_TIME`（UTC）及 `REPOSITORY`（仓库所有者/仓库名）。发布流水线取提交时间作为 `BUILD_TIME`，本地未指定时仍使用当前时间。
 
 维护者更新依赖时，同步修改 `go.mod` 和 `scripts/internal/sources/verify.go`，在全新 Linux 检出中依次运行三个准备脚本，再执行 `go run ./scripts/verify-prepared -print-lock > /tmp/prepared.json`。该命令从固定 Git 提交重新检出并应用补丁。审查差异后更新 `scripts/internal/sources/prepared.json` 并运行 `make verify-prepared`。
 

@@ -66,18 +66,29 @@ index ac7bd83..2377239 100644
  
  	return c.ohm.AddHandler(context.Background(), &Outbound{
 diff --git a/app/dispatcher/default.go b/app/dispatcher/default.go
-index cae9735..a51d6f4 100644
+index cae9735..64f5d35 100644
 --- a/app/dispatcher/default.go
 +++ b/app/dispatcher/default.go
-@@ -14,6 +14,7 @@ import (
+@@ -12,8 +12,10 @@ import (
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
  	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/serial"
  	"github.com/xtls/xray-core/common/session"
  	"github.com/xtls/xray-core/core"
 +	"github.com/xtls/xray-core/features/bandwidth"
  	"github.com/xtls/xray-core/features/dns"
  	"github.com/xtls/xray-core/features/outbound"
  	"github.com/xtls/xray-core/features/policy"
-@@ -93,21 +94,22 @@ func (r *cachedReader) Interrupt() {
+@@ -86,28 +88,27 @@ func (r *cachedReader) Interrupt() {
+ 		r.cache = buf.ReleaseMulti(r.cache)
+ 	}
+ 	r.Unlock()
+-	if p, ok := r.reader.(*pipe.Reader); ok {
+-		p.Interrupt()
+-	}
++	common.Interrupt(r.reader)
+ }
  
  // DefaultDispatcher is a default implementation of Dispatcher.
  type DefaultDispatcher struct {
@@ -107,7 +118,7 @@ index cae9735..a51d6f4 100644
  		}); err != nil {
  			return nil, err
  		}
-@@ -116,11 +118,12 @@ func init() {
+@@ -116,11 +117,12 @@ func init() {
  }
  
  // Init initializes DefaultDispatcher.
@@ -121,7 +132,7 @@ index cae9735..a51d6f4 100644
  	return nil
  }
  
-@@ -169,6 +172,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
+@@ -169,6 +171,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
  				}
  			}
  		}
@@ -129,7 +140,7 @@ index cae9735..a51d6f4 100644
  		if p.Stats.UserDownlink {
  			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
  			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
-@@ -178,6 +182,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
+@@ -178,6 +181,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
  				}
  			}
  		}
@@ -137,7 +148,7 @@ index cae9735..a51d6f4 100644
  
  		if p.Stats.UserOnline {
  			trackOnlineIP(ctx, d.stats, user.Email, sessionInbound.Source.Address.String())
-@@ -194,14 +199,23 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+@@ -194,14 +198,23 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
  		user = sessionInbound.User
  	}
  
@@ -163,7 +174,7 @@ index cae9735..a51d6f4 100644
  			}
  		}
  		if p.Stats.UserDownlink {
-@@ -213,6 +227,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
+@@ -213,6 +226,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
  				}
  			}
  		}
@@ -171,7 +182,7 @@ index cae9735..a51d6f4 100644
  		if p.Stats.UserOnline {
  			trackOnlineIP(ctx, statsManager, user.Email, sessionInbound.Source.Address.String())
  		}
-@@ -263,6 +278,13 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
+@@ -263,6 +277,13 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
  	return false
  }
  
@@ -185,15 +196,472 @@ index cae9735..a51d6f4 100644
  // Dispatch implements routing.Dispatcher.
  func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
  	if !destination.IsValid() {
-@@ -501,7 +523,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+@@ -285,7 +306,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 	sniffingRequest := content.SniffingRequest
+ 	inbound, outbound := d.getLink(ctx)
+ 	if !sniffingRequest.Enabled {
+-		go d.routedDispatch(ctx, outbound, destination)
++		go d.routedDispatch(ctx, outbound, destination, nil)
+ 	} else {
+ 		go func() {
+ 			cReader := &cachedReader{
+@@ -314,7 +335,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 					ob.Target = destination
+ 				}
+ 			}
+-			d.routedDispatch(ctx, outbound, destination)
++			d.routedDispatch(ctx, outbound, destination, nil)
+ 		}()
+ 	}
+ 	return inbound, nil
+@@ -322,6 +343,103 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
+ 
+ // DispatchLink implements routing.Dispatcher.
+ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
++	return d.dispatchLink(ctx, destination, outbound, nil)
++}
++
++type routeKey struct{}
++type routeBinding struct {
++	dispatcher *DefaultDispatcher
++	link       *transport.Link
++	user       *protocol.MemoryUser
++	tag        string
++}
++
++// DispatchLoopback reuses the original metering only for the exact outbound
++// link and user. A new Dispatch/DispatchLink never enters through this method.
++func (d *DefaultDispatcher) DispatchLoopback(ctx context.Context, destination net.Destination, link *transport.Link, allowed func(string, *protocol.MemoryUser) bool) error {
++	b, _ := ctx.Value(routeKey{}).(*routeBinding)
++	check := func() bool {
++		in := session.InboundFromContext(ctx)
++		return ctx.Err() == nil && b != nil && b.dispatcher == d && b.link == link &&
++			in != nil && in.User != nil && in.User == b.user && allowed != nil && allowed(b.tag, b.user)
++	}
++	if !check() {
++		return errors.New("loopback: original link or authorization is no longer valid")
++	}
++	link.Reader = loopbackInput(link.Reader)
++	if w, ok := link.Writer.(*buf.EndpointOverrideWriter); ok {
++		link.Writer = &loopbackOutput{w}
++	}
++	return d.dispatchLink(ctx, destination, link, check)
++}
++
++// The outer outbound still closes this link when Loopback.Process returns.
++// Mux returns immediately for a bare pipe. Keep the same pipe operations
++// (including XUDP error/recovery), but wait for Mux's session completion.
++type loopbackPipe struct{ *pipe.Reader }
++
++// Keep the real endpoint translation on both kinds of read. A timeout must
++// resume the existing reader, never race it with a second read.
++type timedInput struct {
++	source buf.TimeoutReader
++	wait   time.Duration
++}
++
++func (r timedInput) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	return r.source.ReadMultiBufferTimeout(r.wait)
++}
++
++type loopbackEndpoint struct {
++	*buf.EndpointOverrideReader
++	source buf.TimeoutReader
++}
++
++func (r *loopbackEndpoint) ReadMultiBufferTimeout(wait time.Duration) (buf.MultiBuffer, error) {
++	mapped := *r.EndpointOverrideReader
++	mapped.Reader = timedInput{r.source, wait}
++	return mapped.ReadMultiBuffer()
++}
++func (r *loopbackEndpoint) Interrupt() { common.Interrupt(r.source) }
++
++type loopbackOutput struct{ *buf.EndpointOverrideWriter }
++
++func (w *loopbackOutput) Close() error { return common.Close(w.Writer) }
++func (w *loopbackOutput) Interrupt()   { common.Interrupt(w.Writer) }
++
++type loopbackTimeout struct{ *buf.TimeoutWrapperReader }
++
++func (r *loopbackTimeout) Interrupt() {
++	source := r.Reader
++	if limited, ok := source.(*rateLimitReader); ok {
++		source = limited.reader
++	}
++	common.Interrupt(source)
++}
++
++func loopbackInput(input buf.Reader) buf.TimeoutReader {
++	switch r := input.(type) {
++	case *pipe.Reader:
++		return &loopbackPipe{r}
++	case *buf.EndpointOverrideReader:
++		mapped := *r
++		source := loopbackInput(r.Reader)
++		mapped.Reader = source
++		return &loopbackEndpoint{&mapped, source}
++	case *cachedReader:
++		// Initial sniffing has already finished. Keep its buffered data
++		// and make cancellation reach the pending read underneath it.
++		r.reader = loopbackInput(r.reader)
++		return r
++	case *buf.TimeoutWrapperReader:
++		return &loopbackTimeout{r}
++	case buf.TimeoutReader:
++		return r
++	default:
++		return &loopbackTimeout{&buf.TimeoutWrapperReader{Reader: r}}
++	}
++}
++
++func (d *DefaultDispatcher) dispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link, check func() bool) error {
+ 	if !destination.IsValid() {
+ 		return errors.New("Dispatcher: Invalid destination.")
+ 	}
+@@ -338,11 +456,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 		content = new(session.Content)
+ 		ctx = session.ContextWithContent(ctx, content)
+ 	}
+-	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
++	if check == nil {
++		outbound = WrapLink(ctx, d.policy, d.stats, outbound)
++	}
+ 	sniffingRequest := content.SniffingRequest
+-	if !sniffingRequest.Enabled {
+-		d.routedDispatch(ctx, outbound, destination)
+-	} else {
++	if sniffingRequest.Enabled {
+ 		cReader := &cachedReader{
+ 			reader: outbound.Reader.(buf.TimeoutReader),
+ 		}
+@@ -369,10 +487,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
+ 				ob.Target = destination
+ 			}
+ 		}
+-		d.routedDispatch(ctx, outbound, destination)
+ 	}
+ 
+-	return nil
++	return d.routedDispatch(ctx, outbound, destination, check)
+ }
+ 
+ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
+@@ -431,7 +548,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
+ 	return contentResult, contentErr
+ }
+ 
+-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
++func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination, check func() bool) error {
+ 	outbounds := session.OutboundsFromContext(ctx)
+ 	ob := outbounds[len(outbounds)-1]
+ 
+@@ -450,7 +567,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 			errors.LogError(ctx, "non existing tag for platform initialized detour: ", forcedOutboundTag)
+ 			common.Close(link.Writer)
+ 			common.Interrupt(link.Reader)
+-			return
++			return nil
+ 		}
+ 	} else if d.router != nil {
+ 		if route, err := d.router.PickRoute(routingLink); err == nil {
+@@ -467,7 +584,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 				errors.LogWarning(ctx, "non existing outTag: ", outTag)
+ 				common.Close(link.Writer)
+ 				common.Interrupt(link.Reader)
+-				return // DO NOT CHANGE: the traffic shouldn't be processed by default outbound if the specified outbound tag doesn't exist (yet), e.g., VLESS Reverse Proxy
++				return nil // DO NOT CHANGE: the traffic shouldn't be processed by default outbound if the specified outbound tag doesn't exist (yet), e.g., VLESS Reverse Proxy
+ 			}
+ 		} else {
+ 			if err != common.ErrNoClue {
+@@ -485,11 +602,25 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
+ 		errors.LogInfo(ctx, "default outbound handler not exist")
+ 		common.Close(link.Writer)
+ 		common.Interrupt(link.Reader)
+-		return
++		return nil
+ 	}
+ 
++	if check == nil {
++		// Fresh link, including a Mux child. Never reuse a parent binding.
++		if in := session.InboundFromContext(ctx); in != nil && in.User != nil && in.User.Email != "" {
++			ctx = context.WithValue(ctx, routeKey{}, &routeBinding{dispatcher: d, link: link, user: in.User, tag: in.Tag})
++		}
++	} else if !check() {
++		return errors.New("loopback: admission expired during routing")
++	}
+ 	ob.Tag = handler.Tag()
+-	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
++	if original := log.AccessMessageFromContext(ctx); original != nil {
++		// Access can be consumed asynchronously after a later hop. Publish
++		// an independent snapshot, preserving the native message type.
++		accessMessage := *original
++		accessMessage.From = serial.ToString(original.From)
++		accessMessage.To = serial.ToString(original.To)
++		accessMessage.Reason = serial.ToString(original.Reason)
+ 		if tag := handler.Tag(); tag != "" {
+ 			if inTag == "" {
+ 				accessMessage.Detour = tag
+@@ -501,8 +632,9 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
  				accessMessage.Detour = inTag + " >> " + tag
  			}
  		}
 -		log.Record(accessMessage)
-+		log.RecordContext(ctx, accessMessage)
++		log.RecordContext(ctx, &accessMessage)
  	}
  
  	handler.Dispatch(ctx, link)
++	return nil
+ }
+diff --git a/app/dispatcher/loopback_test.go b/app/dispatcher/loopback_test.go
+new file mode 100644
+index 0000000..916c62e
+--- /dev/null
++++ b/app/dispatcher/loopback_test.go
+@@ -0,0 +1,244 @@
++package dispatcher
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/log"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/features/bandwidth"
++	"github.com/xtls/xray-core/features/outbound"
++	"github.com/xtls/xray-core/features/policy"
++	"github.com/xtls/xray-core/features/stats"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++	"golang.org/x/time/rate"
++)
++
++type hopManager struct {
++	outbound.Manager
++	next outbound.Handler
++}
++
++func (m *hopManager) GetDefaultHandler() outbound.Handler { return m.next }
++
++type hopHandler struct {
++	outbound.Handler
++	tag string
++	run func(context.Context, *transport.Link)
++}
++
++func (h *hopHandler) Tag() string                                     { return h.tag }
++func (h *hopHandler) Dispatch(ctx context.Context, l *transport.Link) { h.run(ctx, l) }
++
++type accessLines chan string
++
++func (a accessLines) Write(line string) error { a <- line; return nil }
++func (a accessLines) Close() error            { return nil }
++
++// Use the native asynchronous logger but do not let it stringify the
++// first message until the last hop and all changes to the input are done.
++func TestLoopbackAccessAndOwnership(t *testing.T) {
++	for hops := 0; hops <= 2; hops++ {
++		t.Run(fmt.Sprintf("hops-%d", hops), func(t *testing.T) {
++			gate := make(chan struct{})
++			unblock := sync.OnceFunc(func() { close(gate) })
++			defer unblock()
++			lines := make(accessLines, 8)
++			logger := log.NewLogger(func() log.Writer { <-gate; return lines })
++			binding := log.NewBinding(nil)
++			var submitted int
++			if err := binding.Bind(log.Severity_Debug, func(m log.Message, _ log.Snapshot, _ log.Observer) {
++				if _, ok := m.(*log.AccessMessage); ok {
++					submitted++
++					logger.Handle(m)
++				}
++			}, func() error { return common.Close(logger) }); err != nil {
++				t.Fatal(err)
++			}
++			defer binding.Close()
++			user := &protocol.MemoryUser{Email: "test"}
++			dst := net.TCPDestination(net.LocalHostIP, 80)
++			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++			defer cancel()
++			ctx = log.WithBinding(ctx, binding)
++			ctx = session.ContextWithInbound(ctx, &session.Inbound{User: user, Tag: "in0"})
++			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dst}})
++			from, to, reason := "first", "last", "ok"
++			msg := &log.AccessMessage{From: &from, To: &to, Reason: &reason, Status: log.AccessAccepted}
++			ctx = log.ContextWithAccessMessage(ctx, msg)
++			r, w := pipe.New()
++			defer r.Interrupt()
++			l := &transport.Link{Reader: r, Writer: w}
++			om := new(hopManager)
++			d := &DefaultDispatcher{ohm: om}
++			allow := func(tag string, u *protocol.MemoryUser) bool { return tag == "in0" && u == user }
++			var step int
++			h := &hopHandler{tag: "out0"}
++			om.next = h
++			h.run = func(ctx context.Context, link *transport.Link) {
++				if link != l {
++					t.Fatal("outbound link replaced")
++				}
++				if step == 0 {
++					clone := *link
++					other := &DefaultDispatcher{ohm: om}
++					wrong := session.ContextWithInbound(ctx, &session.Inbound{User: &protocol.MemoryUser{Email: user.Email}})
++					if d.DispatchLoopback(ctx, dst, &clone, allow) == nil || other.DispatchLoopback(ctx, dst, l, allow) == nil || d.DispatchLoopback(wrong, dst, l, allow) == nil {
++						t.Fatal("stale or foreign ownership accepted")
++					}
++				}
++				if step == hops {
++					return
++				}
++				step++
++				h.tag = fmt.Sprintf("out%d", step)
++				ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: fmt.Sprintf("in%d", step), User: user})
++				if err := d.DispatchLoopback(ctx, dst, link, allow); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if err := d.routedDispatch(ctx, l, dst, nil); err != nil {
++				t.Fatal(err)
++			}
++			if submitted != hops+1 || msg.Detour != "" {
++				t.Fatalf("submitted=%d original=%q", submitted, msg.Detour)
++			}
++			from, to, reason = "changed", "changed", "changed"
++			unblock()
++			for i := 0; i <= hops; i++ {
++				select {
++				case line := <-lines:
++					if strings.TrimSpace(line) != fmt.Sprintf("from first accepted last [in%d >> out%d] ok", i, i) {
++						t.Fatalf("snapshot: %s", line)
++					}
++					t.Log(strings.TrimSpace(line))
++				case <-ctx.Done():
++					t.Fatal("missing access message")
++				}
++			}
++		})
++	}
++}
++
++func TestLoopbackTimeoutAndEndpoint(t *testing.T) {
++	inst := new(core.Instance)
++	bm := bandwidth.New()
++	if err := inst.AddFeature(bm); err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	ctx = context.WithValue(ctx, core.XrayKey(1), inst)
++	u := &protocol.MemoryUser{Email: "local"}
++	ctx = session.ContextWithInbound(ctx, &session.Inbound{User: u})
++	lim := rate.NewLimiter(0, 32)
++	bm.SetUserLimiter(u.Email, lim)
++	r, w := pipe.New()
++	defer r.Interrupt()
++	reply, out := pipe.New()
++	defer reply.Interrupt()
++	link := WrapLink(ctx, policy.DefaultManager{}, stats.NoopManager{}, &transport.Link{Reader: r, Writer: out})
++	host, ip := net.DomainAddress("case.test.invalid"), net.LocalHostIP
++	mapped := loopbackInput(&buf.EndpointOverrideReader{Reader: link.Reader, OriginalDest: host, Dest: ip})
++	if loopbackInput(mapped) != mapped {
++		t.Fatal("reader was stacked on second hop")
++	}
++	cache := &cachedReader{reader: mapped}
++	defer cache.Interrupt()
++	scratch := buf.New()
++	defer scratch.Release()
++	if err := cache.Cache(scratch, 10*time.Millisecond); err != buf.ErrReadTimeout {
++		t.Fatalf("first read: %v", err)
++	}
++	packet := func(addr net.Address, n int32) buf.MultiBuffer {
++		mb := testPayload(n)
++		dest := net.UDPDestination(addr, 53)
++		mb[0].UDP = &dest
++		return mb
++	}
++	if err := w.WriteMultiBuffer(packet(host, 7)); err != nil {
++		t.Fatal(err)
++	}
++	if err := cache.Cache(scratch, time.Second); err != nil || scratch.Len() != 7 {
++		t.Fatalf("resume: %v", err)
++	}
++	check := func(rd buf.TimeoutReader, addr net.Address, n int32) {
++		t.Helper()
++		mb, err := rd.ReadMultiBufferTimeout(time.Second)
++		defer buf.ReleaseMulti(mb)
++		if err != nil || len(mb) != 1 || mb.Len() != n || mb[0].UDP == nil || mb[0].UDP.Address != addr || mb[0].UDP.Port != 53 {
++			t.Fatalf("packet %d: %v", n, err)
++		}
++	}
++	check(cache, ip, 7)
++	if err := w.WriteMultiBuffer(packet(host, 9)); err != nil {
++		t.Fatal(err)
++	}
++	check(cache, ip, 9)
++	response := &loopbackOutput{&buf.EndpointOverrideWriter{Writer: link.Writer, OriginalDest: host, Dest: ip}}
++	if err := response.WriteMultiBuffer(packet(ip, 6)); err != nil {
++		t.Fatal(err)
++	}
++	check(reply, host, 6)
++	if err := response.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := reply.ReadMultiBufferTimeout(time.Second); err != io.EOF || lim.Tokens() != 10 {
++		t.Fatalf("close=%v remaining=%v", err, lim.Tokens())
++	}
++	t.Log("timeout, cached replay=7, next=9, reply=6, balance=10")
++}
++
++func TestLoopbackInterruptAndRecheck(t *testing.T) {
++	for _, sniffed := range []bool{false, true} {
++		r, w := pipe.New()
++		defer r.Interrupt()
++		var input buf.Reader = &buf.TimeoutWrapperReader{Reader: r}
++		if sniffed {
++			input = &cachedReader{reader: input.(buf.TimeoutReader)}
++		}
++		rd := loopbackInput(&buf.EndpointOverrideReader{Reader: input})
++		if _, err := rd.ReadMultiBufferTimeout(time.Millisecond); err != buf.ErrReadTimeout {
++			t.Fatalf("no pending read: %v", err)
++		}
++		common.Interrupt(rd)
++		if _, err := rd.ReadMultiBufferTimeout(300 * time.Millisecond); err == nil || err == buf.ErrReadTimeout {
++			t.Fatalf("blocked reader after interrupt, first sniff=%t", sniffed)
++		}
++		w.Close()
++	}
++	d := new(DefaultDispatcher)
++	u := &protocol.MemoryUser{Email: "local"}
++	r, w := pipe.New()
++	defer r.Interrupt()
++	l := &transport.Link{Reader: r, Writer: w}
++	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{User: u})
++	ctx = context.WithValue(ctx, routeKey{}, &routeBinding{dispatcher: d, link: l, user: u})
++	checks := 0
++	d.ohm = &hopManager{next: &hopHandler{run: func(context.Context, *transport.Link) { t.Fatal("revoked between routing and dispatch") }}}
++	if d.DispatchLoopback(ctx, net.TCPDestination(net.LocalHostIP, 80), l, func(string, *protocol.MemoryUser) bool { checks++; return checks == 1 }) == nil || checks != 2 {
++		t.Fatal("missing recheck")
++	}
++	ctrl, ok := l.Reader.(interface {
++		ReturnAnError(error)
++		Recover() error
++	})
++	if !ok {
++		t.Fatal("lost pipe recovery")
++	}
++	ctrl.ReturnAnError(io.EOF)
++	if ctrl.Recover() != io.EOF || ctrl.Recover() != nil {
++		t.Fatal("unexpected recovery")
++	}
++}
 diff --git a/app/dispatcher/ratelimit.go b/app/dispatcher/ratelimit.go
 new file mode 100644
 index 0000000..c74a682
@@ -3019,6 +3487,49 @@ index 8debcc1..c11d2e5 100644
  				From:   conn.RemoteAddr(),
  				To:     "",
  				Status: log.AccessRejected,
+diff --git a/proxy/loopback/loopback.go b/proxy/loopback/loopback.go
+index bf830e2..2c564b4 100644
+--- a/proxy/loopback/loopback.go
++++ b/proxy/loopback/loopback.go
+@@ -6,6 +6,7 @@ import (
+ 	proxyman "github.com/xtls/xray-core/app/proxyman"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/features/routing"
+@@ -13,6 +14,12 @@ import (
+ 	"github.com/xtls/xray-core/transport/internet"
+ )
+ 
++// Implemented only by dispatchers that distinguish a second route for the
++// same link from admission of a new stream.
++type loopbackDispatcher interface {
++	DispatchLoopback(context.Context, net.Destination, *transport.Link, string) error
++}
++
+ type Loopback struct {
+ 	inboundTag         string
+ 	sniffingRequest    session.SniffingRequest
+@@ -40,10 +47,16 @@ func (l *Loopback) Process(ctx context.Context, link *transport.Link, _ internet
+ 		// get a shallow copy to avoid modifying the inbound tag in upstream context
+ 		*inbound = *originInbound
+ 	}
++	previousTag := inbound.Tag
+ 	inbound.Tag = l.inboundTag
+ 	ctx = session.ContextWithInbound(ctx, inbound)
+ 
+-	err := l.dispatcherInstance.DispatchLink(ctx, destination, link)
++	var err error
++	if d, ok := l.dispatcherInstance.(loopbackDispatcher); ok {
++		err = d.DispatchLoopback(ctx, destination, link, previousTag)
++	} else {
++		err = l.dispatcherInstance.DispatchLink(ctx, destination, link)
++	}
+ 	if err != nil {
+ 		return errors.New(ctx, "failed to process loopback connection").Base(err)
+ 	}
 diff --git a/proxy/masque/server.go b/proxy/masque/server.go
 index db8660d..5ed0fad 100644
 --- a/proxy/masque/server.go

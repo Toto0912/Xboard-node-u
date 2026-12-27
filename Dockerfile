@@ -23,10 +23,10 @@ ARG TARGETARCH
 ARG NODE_TAGS="with_quic with_utls with_wireguard with_clash_api http2legacy"
 RUN --mount=type=cache,target=/go/pkg/mod go run ./scripts/verify-prepared -packages "$NODE_TAGS" -os "$TARGETOS" -arch "$TARGETARCH"
 
-RUN --mount=type=cache,target=/go/pkg/mod CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags "-s -w \
-    -X main.version=${VERSION} \
-    -X main.commit=${COMMIT} \
-    -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+ARG BUILD_TIME
+RUN --mount=type=cache,target=/go/pkg/mod CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -buildvcs=false \
+    -ldflags "-s -w -X main.version=${VERSION} -X main.buildTime=${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)} -X main.commit=${COMMIT}" \
     -tags "$NODE_TAGS" \
     -o xboard-node ./cmd/xboard-node
 

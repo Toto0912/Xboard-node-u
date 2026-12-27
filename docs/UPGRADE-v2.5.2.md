@@ -1,4 +1,4 @@
-# xboard-node-u v2.5.2 升级与回退指南
+# xboard-node-u 升级与回退指南（v2.5.2 起）
 
 **从 v2.5.3 起，仅支持从 v2.5.2 或更高版本直接升级。** 旧版 `xbctl upgrade` 可能直接下载最新正式版，不会自动先装 v2.5.2。
 
@@ -8,15 +8,15 @@
 | --- | --- |
 | systemd / OpenRC，低于 v2.5.2 | 先用 [v2.5.2 安装脚本](#首次升级)升至 v2.5.2，[核验各节点](#升级后核对)后再升级到更高版本 |
 | systemd / OpenRC，v2.5.2 及以上 | 有更新的正式版时，可直接执行 `xbctl upgrade`。详见[后续升级](#后续升级) |
-| Docker Compose | 按[容器升级步骤](#docker-compose)预检并更换镜像，无需运行宿主机安装脚本或 `xbctl upgrade` |
+| Docker Compose | 按[容器升级步骤](#docker-compose)预检并更换镜像。低于 v2.5.2 时先切换到 v2.5.2，核验通过后再切换到目标版本 |
 | 全新安装 | 直接安装最新正式版，无需先安装 v2.5.2 |
 
-下方的安装脚本和镜像示例均固定使用 v2.5.2。该版本内置 sing-box 1.14.11 和 Xray-core 26.11.9。
+**从 v2.5.2 升级到 v2.5.3**　受管节点可直接按[后续升级](#后续升级)操作，容器按[Docker Compose](#docker-compose)操作。两套内核版本均未变化。
 
 ## 升级前
 
-- **需要在面板查看版本** 时，先升级到 [Xboard-u v2.5.2](https://github.com/Toto0912/Xboard-u/releases/tag/v2.5.2)，再升级节点。无面板独立运行可跳过这一步。
-- **使用自定义 sing-box 路由或 DNS** 时，先检查本地配置和面板下发的规则。例如，`reject` 动作中多余的 `outbound` 会被拒绝。只修改不适用于该动作的字段，其他动作可能仍需要它们。详见[规则迁移示例](CUSTOM-CONFIG.md#升级到-sing-box-11411)。默认规则无需手动修改。
+- **面板版本显示**　如需在面板查看节点版本，请先确认面板支持 [Xboard-u v2.5.2](https://github.com/Toto0912/Xboard-u/releases/tag/v2.5.2) 引入的版本上报功能。v2.5.3 的 Xray 修复无需同步升级面板。
+- **自定义 sing-box 路由或 DNS**　从低于 v2.5.2 的版本升级时，请先检查本地配置和面板下发的规则。例如，`reject` 动作中多余的 `outbound` 会被拒绝。只修改不适用于该动作的字段，其他动作可能仍需要它们。详见[规则迁移示例](CUSTOM-CONFIG.md#升级到-sing-box-11411)。默认规则无需手动修改。
 - 备份旧版程序或镜像、配置、凭据、证书、缓存和自定义文件，记录当前绑定和服务状态。**重启与回退都会中断已有连接**，请预留维护窗口。
 
 ## 首次升级
@@ -55,20 +55,38 @@ curl -fsSL "$URL/install-alpine.sh" -o install-alpine.sh &&
 
 升级检查仅在 `/run/xboard-node-upgrade` 存放临时请求和结果。若主机上曾运行使用旧检查目录的测试版，且普通用户节点重启时报 `port-hopping: permission denied`，请先核实 `/run/xboard-node` 的属主、访问权限和现有服务用途。新版不会改动旧目录。保留已有的 HY2 端口跳跃状态，勿直接删除目录、放宽权限或切换状态路径。
 
+## 后续升级
+
+对于 systemd / OpenRC 部署，先确认节点程序和 `xbctl` 均为 v2.5.2 或更高版本，各节点运行正常。备份当前配置和程序后，以 root 身份执行下列命令之一。
+
+| 目标 | 命令 |
+| --- | --- |
+| 升级到最新正式版 | `xbctl upgrade` |
+| 从 v2.5.2 指定升级到 v2.5.3 | `xbctl upgrade --version v2.5.3` |
+
+从 v2.5.2 起可直接升级到后续正式版，无需逐个安装中间版本。完成后请[核对版本和各节点的实际收发](#升级后核对)。
+
 ## Docker Compose
 
-容器镜像仅包含节点程序。当前镜像早于 v2.5.2 时，请先按下方步骤切换到 v2.5.2 并完成核验，后续按目标版本说明更新镜像。
+容器镜像仅包含节点程序，无需在宿主机运行安装脚本或 `xbctl upgrade`。**当前镜像早于 v2.5.2 时，先用 v2.5.2 完成一次预检、重建和核验，再用目标版本重复这些步骤。** 已在使用 v2.5.2 的部署可直接切换到 v2.5.3。
 
 请在原 Compose 项目目录操作，保留挂载目录、证书、缓存、流量数据和日志。先记录旧镜像的标签或摘要。若使用会被覆盖的 `:local` 或 `:latest` 标签，先给运行中的镜像另打一个本地标签，供回退使用。
 
-使用[仓库示例](../compose.yaml)和本仓库发布的镜像时，将 `xboard-node` 服务的 `image` 改为 `ghcr.io/toto0912/xboard-node-u:v2.5.2`，移除该服务的 `build: .`。保持旧容器运行，先拉取镜像并用现有挂载和环境变量预检。旧版单文件挂载请将 `-c` 后的路径替换为容器内的实际配置路径。
+使用[仓库示例](../compose.yaml)和本仓库发布的镜像时，移除 `xboard-node` 服务的 `build: .`，按本次目标设置 `image`。
+
+| 本次目标 | `image` |
+| --- | --- |
+| 首次过渡到 v2.5.2 | `ghcr.io/toto0912/xboard-node-u:v2.5.2` |
+| 升级到 v2.5.3 | `ghcr.io/toto0912/xboard-node-u:v2.5.3` |
+
+保持旧容器运行，先拉取镜像并用现有挂载和环境变量预检。旧版单文件挂载请将 `-c` 后的路径替换为容器内的实际配置路径。
 
 ```sh
 docker compose pull xboard-node &&
   docker compose run --rm --no-deps xboard-node -check-config -c /etc/xboard-node/config/config.yml
 ```
 
-如果使用本地构建，请保留 `build: .` 和本地镜像名。在 v2.5.2 源码目录执行 `docker compose build --build-arg VERSION=v2.5.2 xboard-node` 构建镜像，跳过 `docker compose pull`，再执行上面的 `docker compose run` 预检。Dockerfile 未指定版本时默认为 `dev`。
+如果使用本地构建，请保留 `build: .` 和本地镜像名。在对应版本的源码目录构建，例如 v2.5.3 使用 `docker compose build --build-arg VERSION=v2.5.3 xboard-node`。首次过渡时使用 v2.5.2 源码和 `VERSION=v2.5.2`。跳过 `docker compose pull`，执行上面的 `docker compose run` 预检。Dockerfile 未指定版本时默认为 `dev`。
 
 **预检失败时先修正配置，保留旧容器。** 预检通过后再重建容器并核对版本和启动日志。
 
@@ -103,16 +121,8 @@ xbctl status
 xbctl log
 ```
 
-1. **核对程序版本。** 正式发行包的 `xboard-node -v` 首行应显示 `xboard-node v2.5.2` 和构建信息，后两行分别包含 `sing-box 1.14.11-xboard.1` 和 `Xray 26.11.9`。`xbctl version` 显示管理工具版本，也应为 v2.5.2。
+1. **核对程序版本。** `xboard-node -v` 首行和 `xbctl version` 应与本次目标版本一致。首次过渡应为 `v2.5.2`，升级到 v2.5.3 后应为 `v2.5.3`。两个版本的内核行都包含 `sing-box 1.14.11-xboard.1` 和 `Xray 26.11.9`，仅凭内核版本无法判断是否已升级。
 2. **核对各节点。** 在交互终端运行 `xbctl log` 后，按编号选择节点。若历史已关闭或不可用，改用 `xbctl service logs` 查看原始服务日志。Docker 部署使用 [Docker Compose](#docker-compose) 一节的容器命令。核对每个应运行节点的端口和实际收发。
 3. **核对版本上报。** 使用 Xboard-u v2.5.2 时，等待下一轮完整负载上报，再刷新「服务器管理」或「节点管理」。机器模式的节点共用绑定机器上报的版本。若版本留空或显示「未上报」，请先确认服务已用新程序重启，并核对负载上报是否成功。[查看面板入口与筛选规则](v2.4%20-%20lastest%20二次开发功能说明.md#节点版本上报)
 
-## 后续升级
-
-对于 systemd / OpenRC 部署，确认节点程序和管理工具均为 v2.5.2 或更高版本、各节点运行正常后，备份当前配置和程序。如需升级到更新的正式版，以 root 运行以下命令。
-
-```sh
-xbctl upgrade
-```
-
-该命令默认升级到最新正式版，无需逐个安装中间版本。升级完成后，运行 `xboard-node -v` 和 `xbctl version` 核对目标版本，并再次检查各节点的启动状态和实际收发。
+使用 Xray Vision 或原生 `loopback` 出站的节点升级到 v2.5.3 后，请检查实际流量和限速。**回退到 v2.5.2 会重新引入 Vision 下行漏计、限速失效和 `loopback` 重复计量的风险。**

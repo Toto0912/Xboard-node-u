@@ -3,8 +3,6 @@ package xray
 import (
 	"context"
 	"errors"
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/xtls/xray-core/transport/internet/stat"
 	stdnet "net"
 	"sort"
 	"strconv"
@@ -13,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
@@ -23,6 +22,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
 
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -79,6 +79,11 @@ type LimitDispatcher struct {
 	managedSessions map[string]*sessionGroup
 	// A non-nil map gates dispatch on the account authenticated by the inbound.
 	accounts map[string]protocol.Account
+	// Lifetime of one uninterrupted admission for an account. An old
+	// loopback operation cannot follow a later re-grant of the same UUID.
+	grants     map[string]*accountGrant
+	closed     bool
+	generation uint64
 
 	muxOwners  map[string]*mux.XUDPRegistry
 	managedTag string
@@ -88,12 +93,29 @@ type LimitDispatcher struct {
 
 // ─── routing.Dispatcher ──────────────────────────────────────────────────────
 
+// VisionWriter retains the authenticated inbound and can enable splice after
+// the handshake. Give the downstream copier its own decision before dispatch
+// starts, so all payload still goes through the metered writer. Even an
+// unlimited connection may acquire a live bandwidth limit later.
+func (d *LimitDispatcher) meteredContext(ctx context.Context, dest net.Destination) context.Context {
+	in := session.InboundFromContext(ctx)
+	if dest.Network != net.Network_TCP || in == nil || in.Name != "vless" ||
+		d.managedTag == "" || in.Tag != d.managedTag || in.User == nil || in.User.Email == "" ||
+		(in.CanSpliceCopy != 1 && in.CanSpliceCopy != 2) {
+		return ctx
+	}
+	downstream := *in
+	downstream.CanSpliceCopy = 3
+	return session.ContextWithInbound(ctx, &downstream)
+}
+
 func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	ctx, email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return nil, err
 	}
 
+	ctx = d.meteredContext(ctx, dest)
 	link, err := d.innerDisp.Dispatch(ctx, dest)
 	if err != nil {
 		if email != "" && isTCP {
@@ -109,11 +131,12 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 }
 
 func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
-	email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
+	ctx, email, sourceIP, isTCP, err := d.identifyAndCheck(ctx, dest)
 	if err != nil {
 		return err
 	}
 
+	ctx = d.meteredContext(ctx, dest)
 	if email == "" {
 		return d.innerDisp.DispatchLink(ctx, dest, link)
 	}
@@ -125,36 +148,122 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 	return nil
 }
 
-// identifyAndCheck extracts user identity from the session context, enforces
-// device limits, and returns the user's email, source IP, and TCP flag.
-// Returns a non-nil error only when the connection should be rejected.
-func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (email, sourceIP string, isTCP bool, err error) {
+type accountGrant struct {
+	lifetime context.Context
+	revoke   context.CancelFunc
+	owner    *LimitDispatcher
+	email    string
+}
+
+type admissionKey struct{}
+
+type admission struct {
+	grant *accountGrant
+	user  *protocol.MemoryUser
+}
+
+func (d *LimitDispatcher) policy() *kernel.UserPolicy {
+	if d.userPolicy == nil {
+		return nil
+	}
+	return d.userPolicy.Load()
+}
+
+func policyLimitFor(p *kernel.UserPolicy, email string) (*int, bool) {
+	if p == nil {
+		return nil, true
+	}
+	idStr, ok := strings.CutPrefix(email, "user@")
+	id, err := strconv.Atoi(idStr)
+	if !ok || err != nil {
+		return nil, false
+	}
+	limit, allowed := p.DeviceLimit(id, "")
+	return &limit, allowed
+}
+
+// Capture the grant under the same lock as account validation. Dispatch may
+// already be routing the outbound pipe before it returns the inbound pipe.
+func (d *LimitDispatcher) admitManaged(ctx context.Context, in *session.Inbound) *admission {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.registerLocked(ctx, in.User, in.Conn) {
+		return nil
+	}
+	email := in.User.Email
+	grant := d.grants[email]
+	if grant == nil {
+		if d.grants == nil {
+			d.grants = make(map[string]*accountGrant)
+		}
+		lifetime, revoke := context.WithCancel(context.Background())
+		grant = &accountGrant{owner: d, email: email, lifetime: lifetime, revoke: revoke}
+		d.grants[email] = grant
+	}
+	return &admission{grant: grant, user: in.User}
+}
+
+// DispatchLoopback is only called by the native loopback outbound. The
+// dispatcher that actually wrapped the link also checks its identity, both
+// before sniffing and immediately before handing it to the selected outbound.
+func (d *LimitDispatcher) DispatchLoopback(ctx context.Context, dest net.Destination, link *transport.Link, previousTag string) error {
+	a, _ := ctx.Value(admissionKey{}).(*admission)
+	if a == nil {
+		in := session.InboundFromContext(ctx)
+		if previousTag != "" && previousTag == d.managedTag && in != nil && in.User != nil && in.User.Email != "" {
+			return errors.New("loopback: missing managed admission")
+		}
+		return d.DispatchLink(ctx, dest, link)
+	}
+	inner, ok := d.innerDisp.(*xrayDispatcher.DefaultDispatcher)
+	if !ok || a.grant.owner != d {
+		return errors.New("loopback: dispatcher mismatch")
+	}
+	// The caller of Dispatch can outlive the instance. In particular, a Mux
+	// worker waiting on an idle pipe must also wake on retirement or Stop.
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.grant.lifetime, cancel)
+	defer func() { stop(); cancel() }()
+	return inner.DispatchLoopback(ctx, dest, link, func(tag string, user *protocol.MemoryUser) bool {
+		if tag != d.managedTag || user != a.user || user.Email != a.grant.email {
+			return false
+		}
+		if _, allowed := policyLimitFor(d.policy(), user.Email); !allowed {
+			return false
+		}
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		return d.grants[user.Email] == a.grant && d.activeAccountLocked(user)
+	})
+}
+
+// A new Dispatch or DispatchLink always admits a new logical flow, even when
+// its context was inherited from an existing Mux carrier.
+func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destination) (context.Context, string, string, bool, error) {
+	if ctx.Value(admissionKey{}) != nil {
+		ctx = context.WithValue(ctx, admissionKey{}, (*admission)(nil))
+	}
 	si := session.InboundFromContext(ctx)
-	if si == nil || si.User == nil || len(si.User.Email) == 0 {
-		return "", "", false, nil
+	if si == nil || si.User == nil || si.User.Email == "" {
+		return ctx, "", "", false, nil
 	}
-	email = si.User.Email
-	var policy *kernel.UserPolicy
-	if d.userPolicy != nil {
-		policy = d.userPolicy.Load()
-	}
+	email := si.User.Email
+	policy := d.policy()
 	var policyLimit *int
-	if si.Tag == d.managedTag && policy != nil {
-		idStr, ok := strings.CutPrefix(email, "user@")
-		id, parseErr := strconv.Atoi(idStr)
-		limit, allowed := policy.DeviceLimit(id, "")
-		if !ok || parseErr != nil || !allowed {
-			return "", "", false, errors.New("managed user is not active")
+	if si.Tag == d.managedTag && d.managedTag != "" {
+		var allowed bool
+		policyLimit, allowed = policyLimitFor(policy, email)
+		if !allowed {
+			return ctx, "", "", false, errors.New("managed user is not active")
 		}
-		policyLimit = &limit
-	}
-	// The native UserManager prevents future handshakes. Keep accepted managed
-	// streams by identity so withdrawing an account also ends its active traffic.
-	if si.Tag == d.managedTag && d.managedTag != "" && (si.Conn != nil || d.accounts != nil) {
-		if !d.registerManagedSession(ctx, si.User, si.Conn) {
-			return "", "", false, errors.New("managed user is not active")
+		a := d.admitManaged(ctx, si)
+		if a == nil {
+			return ctx, "", "", false, errors.New("managed user is not active")
 		}
+		ctx = context.WithValue(ctx, admissionKey{}, a)
 	}
+	var sourceIP string
+	var isTCP bool
 	if si.Source.Address == nil || !si.Source.Address.Family().IsIP() {
 		d.mu.RLock()
 		limit := d.deviceLimits[email]
@@ -163,9 +272,9 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 			limit = *policyLimit
 		}
 		if limit > 0 {
-			return "", "", false, errors.New("source IP required for device limit")
+			return ctx, "", "", false, errors.New("source IP required for device limit")
 		}
-		return "", "", false, nil
+		return ctx, "", "", false, nil
 	}
 	sourceIP = si.Source.Address.IP().String()
 	isTCP = dest.Network == net.Network_TCP
@@ -173,20 +282,41 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	if d.checkDeviceLimit(email, sourceIP, isTCP, policyLimit) {
 		policy.NoteDeviceLimitRejection()
 		nlog.Use(d.appLog).Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
-		return "", "", false, errors.New("device limit exceeded for " + email)
+		return ctx, "", "", false, errors.New("device limit exceeded for " + email)
 	}
-	return email, sourceIP, isTCP, nil
+	return ctx, email, sourceIP, isTCP, nil
 }
 
 // trackLink records connection lifecycle without mutating xray-core owned
 // transport primitives. This keeps mux/XUDP compatible while still allowing
 // the dispatcher to release device-limit state when the link closes.
 func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) *closeTrackingWriter {
-	d.connCount.Add(1)
-
-	onClose := func() {
+	d.mu.RLock()
+	generation := d.generation
+	if d.closed {
+		// An asynchronous Dispatch can finish after Close and ResetConns.
+		// Do not recreate a connection on the retired dispatcher.
+		d.mu.RUnlock()
 		if isTCP {
 			d.delConn(email, sourceIP)
+		}
+		writer := &closeTrackingWriter{Writer: link.Writer, onClose: func() {}}
+		link.Writer = writer
+		return writer
+	}
+	d.connCount.Add(1)
+	d.mu.RUnlock()
+
+	onClose := func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		// A late close from a retired pipe must not subtract from the new
+		// generation or take the reset counter below zero.
+		if generation != d.generation {
+			return
+		}
+		if isTCP {
+			d.delConnLocked(email, sourceIP)
 		}
 		d.connCount.Add(-1)
 	}
@@ -211,6 +341,14 @@ func (d *LimitDispatcher) Start() error {
 }
 
 func (d *LimitDispatcher) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	grants := d.grants
+	d.grants = nil
+	d.mu.Unlock()
+	for _, g := range grants {
+		g.revoke()
+	}
 	if c, ok := d.inner.(interface{ Close() error }); ok {
 		return c.Close()
 	}
@@ -258,7 +396,7 @@ func (d *LimitDispatcher) registerManagedSession(ctx context.Context, user *prot
 	return d.registerLocked(ctx, user, conn)
 }
 
-func (d *LimitDispatcher) registerLocked(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
+func (d *LimitDispatcher) activeAccountLocked(user *protocol.MemoryUser) bool {
 	email := user.Email
 	if d.emailToUID != nil && d.emailToUID[email] == 0 {
 		return false
@@ -269,6 +407,14 @@ func (d *LimitDispatcher) registerLocked(ctx context.Context, user *protocol.Mem
 			return false
 		}
 	}
+	return true
+}
+
+func (d *LimitDispatcher) registerLocked(ctx context.Context, user *protocol.MemoryUser, conn net.Conn) bool {
+	if d.closed || !d.activeAccountLocked(user) {
+		return false
+	}
+	email := user.Email
 	// Native UDP registered its association on authentication.
 	if conn == nil {
 		return true
@@ -308,9 +454,14 @@ func (d *LimitDispatcher) retireAccounts(users []model.UserSpec) error {
 	}
 	var closing []handle
 	var registries []*mux.XUDPRegistry
+	var revoked []*accountGrant
 	for _, u := range users {
 		email := userEmail(u.ID)
 		delete(d.accounts, email)
+		if g := d.grants[email]; g != nil {
+			delete(d.grants, email)
+			revoked = append(revoked, g)
+		}
 		if owned := d.muxOwners[email]; owned != nil {
 			delete(d.muxOwners, email)
 			registries = append(registries, owned)
@@ -323,6 +474,9 @@ func (d *LimitDispatcher) retireAccounts(users []model.UserSpec) error {
 		}
 	}
 	d.mu.Unlock()
+	for _, g := range revoked {
+		g.revoke()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var failures []error
@@ -398,6 +552,13 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 	d.mu.Lock()
 	d.emailToUID = emailToUID
 	d.deviceLimits = deviceLimits
+	var removed []*accountGrant
+	for email, g := range d.grants {
+		if emailToUID[email] == 0 {
+			delete(d.grants, email)
+			removed = append(removed, g)
+		}
+	}
 	var revoked []net.Conn
 	for email, sessions := range d.managedSessions {
 		if emailToUID[email] != 0 {
@@ -409,6 +570,9 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 		delete(d.managedSessions, email)
 	}
 	d.mu.Unlock()
+	for _, g := range removed {
+		g.revoke()
+	}
 	for _, conn := range revoked {
 		conn.Close()
 	}
@@ -417,9 +581,16 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 func (d *LimitDispatcher) ResetConns() {
 	d.mu.Lock()
 	d.activeIPs = make(map[string]map[string]int)
+	grants := d.grants
+	d.grants = nil
+	d.generation++
+	d.connCount.Store(0)
 	owners := d.muxOwners
 	d.muxOwners = nil
 	d.mu.Unlock()
+	for _, g := range grants {
+		g.revoke()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for _, owner := range owners {
@@ -427,7 +598,6 @@ func (d *LimitDispatcher) ResetConns() {
 			nlog.Use(d.appLog).Warn("mux retirement on shutdown", "error", err)
 		}
 	}
-	d.connCount.Store(0)
 }
 
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.
@@ -515,6 +685,10 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool, o
 func (d *LimitDispatcher) delConn(email, sourceIP string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.delConnLocked(email, sourceIP)
+}
+
+func (d *LimitDispatcher) delConnLocked(email, sourceIP string) {
 	if ips, ok := d.activeIPs[email]; ok {
 		ips[sourceIP]--
 		if ips[sourceIP] <= 0 {

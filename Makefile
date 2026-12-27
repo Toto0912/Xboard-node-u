@@ -7,7 +7,16 @@ VERSION ?= $(shell cat VERSION 2>/dev/null || git describe --tags --always --dir
 .DEFAULT_GOAL := build
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 REPOSITORY ?= $(GITHUB_REPOSITORY)
-LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X main.commit=$(shell git rev-parse --short HEAD 2>/dev/null || echo unknown) -X main.releaseRepository=$(REPOSITORY)
+# A release and its unpacked sources share explicit metadata. Ordinary Git
+# builds still carry Go's automatic VCS information for local debugging.
+GO_BUILD := go build -trimpath
+ifdef COMMIT
+GO_BUILD += -buildvcs=false
+else
+COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+endif
+LDFLAGS := -s -w -X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME) -X main.commit=$(COMMIT)
+XBCTL_LDFLAGS := $(LDFLAGS) -X main.releaseRepository=$(REPOSITORY)
 BUILD_TAGS := with_quic with_utls with_wireguard with_clash_api http2legacy
 
 .PHONY: prepare verify-prepared
@@ -26,20 +35,20 @@ prepare:
 build: prepare
 build build-prepared:
 	go run ./scripts/verify-prepared -packages "$(BUILD_TAGS)"
-	go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node ./cmd/xboard-node
-	go build -ldflags "$(LDFLAGS)" -o xbctl ./cmd/xbctl
+	$(GO_BUILD) -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node ./cmd/xboard-node
+	$(GO_BUILD) -ldflags "$(XBCTL_LDFLAGS)" -o xbctl ./cmd/xbctl
 
 # Build for Linux amd64
 build-linux: prepare
 	go run ./scripts/verify-prepared -packages "$(BUILD_TAGS)" -os linux -arch amd64
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node-linux-amd64 ./cmd/xboard-node
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o xbctl-linux-amd64 ./cmd/xbctl
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO_BUILD) -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node-linux-amd64 ./cmd/xboard-node
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO_BUILD) -ldflags "$(XBCTL_LDFLAGS)" -o xbctl-linux-amd64 ./cmd/xbctl
 
 # Build for Linux arm64
 build-linux-arm64: prepare
 	go run ./scripts/verify-prepared -packages "$(BUILD_TAGS)" -os linux -arch arm64
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node-linux-arm64 ./cmd/xboard-node
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o xbctl-linux-arm64 ./cmd/xbctl
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO_BUILD) -ldflags "$(LDFLAGS)" -tags "$(BUILD_TAGS)" -o xboard-node-linux-arm64 ./cmd/xboard-node
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO_BUILD) -ldflags "$(XBCTL_LDFLAGS)" -o xbctl-linux-arm64 ./cmd/xbctl
 
 # Build all platforms
 build-all: build-linux build-linux-arm64
@@ -56,7 +65,7 @@ clean:
 
 # Build Docker image
 docker:
-	docker build --build-arg VERSION="$(VERSION)" -t xboard-node:$(VERSION) -t xboard-node:latest .
+	docker build --build-arg VERSION="$(VERSION)" --build-arg COMMIT="$(COMMIT)" --build-arg BUILD_TIME="$(BUILD_TIME)" -t xboard-node:$(VERSION) -t xboard-node:latest .
 
 # Install to system (single node, legacy compat)
 install: build

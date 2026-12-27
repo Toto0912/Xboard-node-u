@@ -14,8 +14,15 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    outputs:
+      build_time: ${{ steps.metadata.outputs.build_time }}
     steps:
       - uses: actions/checkout@v7
+      - name: Fix build timestamp to the source commit (UTC)
+        id: metadata
+        run: |
+          epoch=$(git show -s --format=%ct HEAD)
+          date -u -d "@$epoch" '+build_time=%Y-%m-%dT%H:%M:%SZ' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -48,6 +55,8 @@ jobs:
         env:
           VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
           REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          BUILD_TIME: ${{ needs.test.outputs.build_time }}
         run: |
           if [ "${{ matrix.arch }}" = amd64 ]; then
             make build-linux
@@ -90,7 +99,7 @@ jobs:
   release:
     name: GitHub Release
     runs-on: ubuntu-latest
-    needs: [build, alpine-test]
+    needs: [test, build, alpine-test]
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
@@ -113,7 +122,12 @@ jobs:
           tar --exclude='.git' --exclude='./dist' -czf dist/source-with-kernels.tar.gz .
           cd dist
           sha256sum xboard-node-linux-* xbctl-linux-* install.sh install-alpine.sh LICENSE THIRD_PARTY_NOTICES.md licenses.tar.gz source-with-kernels.tar.gz > SHA256SUMS.txt
-      - name: Build from the packaged source outside the checkout
+      - name: Verify packaged source reproduces both Linux amd64 binaries
+        env:
+          CGO_ENABLED: "0"
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          BUILD_TIME: ${{ needs.test.outputs.build_time }}
         run: |
           src=$(mktemp -d "$RUNNER_TEMP/node-source.XXXXXX")
           tar -xzf dist/source-with-kernels.tar.gz -C "$src"
@@ -122,6 +136,8 @@ jobs:
           "$src/xboard-node" -v > "$src/version.txt"
           sh scripts/check-version.sh "$GITHUB_REF_NAME" "$src/version.txt"
           test -x "$src/xbctl"
+          cmp dist/xboard-node-linux-amd64 "$src/xboard-node"
+          cmp dist/xbctl-linux-amd64 "$src/xbctl"
       - name: Select release notes
         id: notes
         env:
@@ -141,7 +157,7 @@ jobs:
   docker:
     name: Tagged Docker image
     runs-on: ubuntu-latest
-    needs: [build, alpine-test]
+    needs: [test, build, alpine-test]
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: read
@@ -171,9 +187,11 @@ jobs:
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - name: Run both image architectures before publishing
+        env:
+          BUILD_TIME: ${{ needs.test.outputs.build_time }}
         run: |
           for arch in amd64 arm64; do
-            docker buildx build --load --platform linux/$arch --build-arg VERSION="$GITHUB_REF_NAME" --build-arg COMMIT="$GITHUB_SHA" -t "node-check:$arch" .
+            docker buildx build --load --platform linux/$arch --build-arg VERSION="$GITHUB_REF_NAME" --build-arg COMMIT="$GITHUB_SHA" --build-arg BUILD_TIME="$BUILD_TIME" -t "node-check:$arch" .
             docker run --rm --platform linux/$arch "node-check:$arch" -v > "$RUNNER_TEMP/version.txt"
             sh scripts/check-version.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/version.txt"
           done
@@ -186,3 +204,4 @@ jobs:
           build-args: |
             VERSION=${{ github.ref_name }}
             COMMIT=${{ github.sha }}
+            BUILD_TIME=${{ needs.test.outputs.build_time }}
