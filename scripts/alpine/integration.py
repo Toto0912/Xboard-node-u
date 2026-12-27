@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -397,12 +398,17 @@ try:
     wait_for(proxy_get)
     record("xbctl bindings preserve existing credentials and restart OpenRC services")
 
-    # A binary that passes -v but dies on startup exercises transactional rollback.
+    # Downloaded artifacts may have mode 0644 on the read-only /release mount.
+    # Delegate version and preflight checks to a private executable copy.
+    real_node = Path("/tmp/rollback-test-node")
+    shutil.copyfile("/release/xboard-node-linux-amd64", real_node)
+    real_node.chmod(0o755)
+    attempted = Path("/tmp/candidate-start-attempted")
     fake = Path("/tmp/bad-node")
-    fake.write_text('''#!/bin/sh
+    fake.write_text(f'''#!/bin/sh
 case "$1" in
-    -v|-check-local-files|--cleanup-port-hopping) exec /release/xboard-node-linux-amd64 "$@" ;;
-    *) : >/tmp/candidate-start-attempted; exit 42 ;;
+    -v|-check-local-files|--cleanup-port-hopping) exec "{real_node}" "$@" ;;
+    *) : >"{attempted}"; exit 42 ;;
 esac
 ''')
     fake.chmod(0o755)
@@ -411,7 +417,7 @@ esac
     before_hash = digest(BIN)
     before_creds = creds.read_bytes()
     run("xbctl", "upgrade", "--binary", str(fake), "--xbctl-binary", "/release/xbctl-linux-amd64", "--checksums", "/tmp/fake.sha256", ok=False)
-    assert Path("/tmp/candidate-start-attempted").exists()
+    assert attempted.exists()
     assert CONFIG.read_bytes() == before_cfg and digest(BIN) == before_hash
     assert creds.read_bytes() == before_creds
     assert Path("/etc/runlevels/default/xboard-node").is_symlink()
@@ -431,8 +437,10 @@ esac
     record("OpenRC default runlevel starts enabled service (container boot simulation)")
 
     # Upgrading a stopped service and failing must preserve the stopped state.
+    attempted.unlink()
     run("xbctl", "stop")
     run("xbctl", "upgrade", "--binary", str(fake), "--xbctl-binary", "/release/xbctl-linux-amd64", "--checksums", "/tmp/fake.sha256", ok=False)
+    assert attempted.exists()
     assert not node_pids() and CONFIG.read_bytes() == before_cfg and digest(BIN) == before_hash
     run("xbctl", "start")
     wait_for(proxy_get)
